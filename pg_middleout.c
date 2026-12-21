@@ -49,6 +49,16 @@
 
 #define	EXTENSION_NAME	"pg_middleout"
 
+/*
+ * MemoizePath.calls was renamed to est_calls in PostgreSQL 19 (it is shown by
+ * EXPLAIN there); keep building against both.
+ */
+#if PG_VERSION_NUM >= 190000
+#define MEMOIZE_EST_CALLS(mpath)	((mpath)->est_calls)
+#else
+#define MEMOIZE_EST_CALLS(mpath)	((mpath)->calls)
+#endif
+
 PG_MODULE_MAGIC_EXT(
 					.name = EXTENSION_NAME,
 					.version = "0.1.0"
@@ -457,7 +467,7 @@ cost_memoize_rescan(PlannerInfo *root, MemoizePath *mpath,
 	Cost		input_startup_cost = mpath->subpath->startup_cost;
 	Cost		input_total_cost = mpath->subpath->total_cost;
 	double		tuples = mpath->subpath->rows;
-	double		calls = mpath->est_calls;
+	double		calls = MEMOIZE_EST_CALLS(mpath);
 	int			width = mpath->subpath->pathtarget->width;
 
 	double		hash_mem_bytes;
@@ -808,7 +818,7 @@ memoize_subplan_walker(Node *node, void *context)
 			curcost = splan->startup_cost + ctx->calls * splan->per_call_cost;
 
 			elog(DEBUG5, "SubPlan Memoization costing: calls = %.0lf, current cost: %.4lf, memoized cost: %.4lf",
-				 mpath->est_calls, curcost, rescan_startup_cost + ctx->calls * rescan_total_cost);
+				 MEMOIZE_EST_CALLS(mpath), curcost, rescan_startup_cost + ctx->calls * rescan_total_cost);
 
 			if (curcost < rescan_startup_cost + ctx->calls * rescan_total_cost)
 				/* Refuse memoising, go forth */
