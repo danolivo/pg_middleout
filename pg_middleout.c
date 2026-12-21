@@ -968,8 +968,8 @@ upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
 	PathWalkerCtx ctx;
 
 	if (upper_paths_hook_next)
-		(*upper_paths_hook_next) (root, UPPERREL_FINAL,
-								  input_rel, output_rel, &extra);
+		(*upper_paths_hook_next) (root, stage,
+								  input_rel, output_rel, extra);
 
 	/*
 	 * No need to do anything if memoisation is disabled in the core or in the
