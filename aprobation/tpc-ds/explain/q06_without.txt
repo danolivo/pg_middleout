@@ -1,0 +1,89 @@
+                                                                                        QUERY PLAN                                                                                         
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=1706289.85..1706289.89 rows=17 width=11) (actual time=78951.005..78951.209 rows=44.00 loops=1)
+   Buffers: shared hit=33499045 read=49491
+   I/O Timings: shared read=433.783
+   InitPlan 1
+     ->  Unique  (cost=2520.50..2520.66 rows=31 width=4) (actual time=4.107..4.114 rows=1.00 loops=1)
+           Buffers: shared hit=1427
+           ->  Sort  (cost=2520.50..2520.58 rows=31 width=4) (actual time=4.104..4.107 rows=31.00 loops=1)
+                 Sort Key: date_dim.d_month_seq
+                 Sort Method: quicksort  Memory: 25kB
+                 Buffers: shared hit=1427
+                 ->  Seq Scan on date_dim  (cost=0.00..2519.73 rows=31 width=4) (actual time=2.005..4.090 rows=31.00 loops=1)
+                       Filter: ((d_year = 2002) AND (d_moy = 3))
+                       Rows Removed by Filter: 73018
+                       Buffers: shared hit=1424
+   ->  Sort  (cost=1703769.19..1703769.23 rows=17 width=11) (actual time=78951.004..78951.202 rows=44.00 loops=1)
+         Sort Key: (count(*)), a.ca_state
+         Sort Method: quicksort  Memory: 26kB
+         Buffers: shared hit=33499045 read=49491
+         I/O Timings: shared read=433.783
+         ->  GroupAggregate  (cost=70234.83..1703768.84 rows=17 width=11) (actual time=957.847..78951.081 rows=44.00 loops=1)
+               Group Key: a.ca_state
+               Filter: (count(*) >= 10)
+               Rows Removed by Filter: 6
+               Buffers: shared hit=33499042 read=49491
+               I/O Timings: shared read=433.783
+               ->  Nested Loop  (cost=70234.83..1703766.41 rows=360 width=3) (actual time=396.057..78945.352 rows=2707.00 loops=1)
+                     Buffers: shared hit=33499042 read=49491
+                     I/O Timings: shared read=433.783
+                     ->  Gather Merge  (cost=70234.55..70360.21 rows=1079 width=7) (actual time=378.591..415.094 rows=25904.00 loops=1)
+                           Workers Planned: 2
+                           Workers Launched: 2
+                           Buffers: shared hit=160594 read=49491
+                           I/O Timings: shared read=433.783
+                           ->  Sort  (cost=69234.52..69235.65 rows=450 width=7) (actual time=371.029..373.012 rows=8634.67 loops=3)
+                                 Sort Key: a.ca_state
+                                 Sort Method: quicksort  Memory: 578kB
+                                 Buffers: shared hit=159167 read=49491
+                                 I/O Timings: shared read=433.783
+                                 Worker 0:  Sort Method: quicksort  Memory: 585kB
+                                 Worker 1:  Sort Method: quicksort  Memory: 598kB
+                                 ->  Nested Loop  (cost=1961.93..69214.69 rows=450 width=7) (actual time=4.149..366.514 rows=8634.67 loops=3)
+                                       Buffers: shared hit=159153 read=49491
+                                       I/O Timings: shared read=433.783
+                                       ->  Nested Loop  (cost=1961.64..69053.37 rows=450 width=8) (actual time=4.061..350.695 rows=8634.67 loops=3)
+                                             Buffers: shared hit=81439 read=49491
+                                             I/O Timings: shared read=433.783
+                                             ->  Parallel Hash Join  (cost=1961.35..68905.65 rows=470 width=8) (actual time=4.024..329.699 rows=8854.33 loops=3)
+                                                   Hash Cond: (s.ss_sold_date_sk = d.d_date_sk)
+                                                   Buffers: shared hit=3725 read=49491
+                                                   I/O Timings: shared read=433.783
+                                                   ->  Parallel Seq Scan on store_sales s  (cost=0.00..63793.68 rows=1200168 width=12) (actual time=0.430..227.744 rows=960134.67 loops=3)
+                                                         Buffers: shared hit=2301 read=49491
+                                                         I/O Timings: shared read=433.783
+                                                   ->  Parallel Hash  (cost=1961.12..1961.12 rows=18 width=4) (actual time=2.250..2.252 rows=10.33 loops=3)
+                                                         Buckets: 1024  Batches: 1  Memory Usage: 40kB
+                                                         Buffers: shared hit=1424
+                                                         ->  Parallel Seq Scan on date_dim d  (cost=0.00..1961.12 rows=18 width=4) (actual time=1.333..1.874 rows=10.33 loops=3)
+                                                               Filter: (d_month_seq = (InitPlan 1).col1)
+                                                               Rows Removed by Filter: 24339
+                                                               Buffers: shared hit=1424
+                                             ->  Index Scan using customer_pkey on customer c  (cost=0.29..0.31 rows=1 width=8) (actual time=0.002..0.002 rows=0.98 loops=26563)
+                                                   Index Cond: (c_customer_sk = s.ss_customer_sk)
+                                                   Index Searches: 25904
+                                                   Buffers: shared hit=77714
+                                       ->  Index Scan using customer_address_pkey on customer_address a  (cost=0.29..0.36 rows=1 width=7) (actual time=0.001..0.001 rows=1.00 loops=25904)
+                                             Index Cond: (ca_address_sk = c.c_current_addr_sk)
+                                             Index Searches: 25904
+                                             Buffers: shared hit=77714
+                     ->  Index Scan using item_pkey on item i  (cost=0.29..1513.81 rows=1 width=4) (actual time=3.030..3.030 rows=0.10 loops=25904)
+                           Index Cond: (i_item_sk = s.ss_item_sk)
+                           Filter: (i_current_price > (1.2 * (SubPlan 2)))
+                           Rows Removed by Filter: 1
+                           Index Searches: 25904
+                           Buffers: shared hit=33338448
+                           SubPlan 2
+                             ->  Aggregate  (cost=1513.49..1513.50 rows=1 width=32) (actual time=3.020..3.020 rows=1.00 loops=25904)
+                                   Buffers: shared hit=33260736
+                                   ->  Seq Scan on item j  (cost=0.00..1509.00 rows=1796 width=6) (actual time=0.008..2.889 rows=1792.01 loops=25904)
+                                         Filter: (i_category = i.i_category)
+                                         Rows Removed by Filter: 16208
+                                         Buffers: shared hit=33260736
+ Planning:
+   Buffers: shared hit=344
+ Planning Time: 1.912 ms
+ Execution Time: 78951.360 ms
+(85 rows)
+
