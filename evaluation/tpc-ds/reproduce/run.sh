@@ -19,9 +19,6 @@ for q in q01 q30 q81 q06; do
 			echo "SET statement_timeout = '$TIMEOUT';"
 			if [ "$mode" = with ]; then
 				echo "LOAD 'pg_middleout';"
-				# q01, q30, q81: the cache key is a CTE column without statistics,
-				# so the cost model does not pick Memoize on its own (see README).
-				[ "$q" != q06 ] && echo "SET pg_middleout.force_memoize_subplan = on;"
 			fi
 			printf 'EXPLAIN (ANALYZE, BUFFERS) '
 			cat "$HERE/../queries/$q.sql"

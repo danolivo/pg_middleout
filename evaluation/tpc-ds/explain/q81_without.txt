@@ -1,38 +1,31 @@
                                                                                                                                                                                                                         QUERY PLAN                                                                                                                                                                                                                         
 -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Limit  (cost=20157.89..20157.91 rows=7 width=236) (actual time=31842.329..31842.542 rows=100.00 loops=1)
-   Buffers: shared hit=128512 read=848
-   I/O Timings: shared read=8.859
+ Limit  (cost=20157.89..20157.91 rows=7 width=236) (actual time=32312.122..32312.374 rows=100.00 loops=1)
+   Buffers: shared hit=129360
    CTE customer_total_return
-     ->  GroupAggregate  (cost=7093.18..7187.76 rows=706 width=39) (actual time=52.530..65.571 rows=27598.00 loops=1)
+     ->  GroupAggregate  (cost=7093.18..7187.76 rows=706 width=39) (actual time=46.712..59.691 rows=27598.00 loops=1)
            Group Key: catalog_returns.cr_returning_customer_sk, customer_address_1.ca_state
-           Buffers: shared hit=87694 read=848
-           I/O Timings: shared read=8.859
-           ->  Gather Merge  (cost=7093.18..7173.64 rows=706 width=13) (actual time=52.518..56.800 rows=28069.00 loops=1)
+           Buffers: shared hit=88542
+           ->  Gather Merge  (cost=7093.18..7173.64 rows=706 width=13) (actual time=46.693..51.132 rows=28069.00 loops=1)
                  Workers Planned: 1
                  Workers Launched: 1
-                 Buffers: shared hit=87694 read=848
-                 I/O Timings: shared read=8.859
-                 ->  Sort  (cost=6093.17..6094.21 rows=415 width=13) (actual time=51.174..52.476 rows=14034.50 loops=2)
+                 Buffers: shared hit=88542
+                 ->  Sort  (cost=6093.17..6094.21 rows=415 width=13) (actual time=45.101..46.145 rows=14034.50 loops=2)
                        Sort Key: catalog_returns.cr_returning_customer_sk, customer_address_1.ca_state
-                       Sort Method: quicksort  Memory: 840kB
-                       Buffers: shared hit=87694 read=848
-                       I/O Timings: shared read=8.859
-                       Worker 0:  Sort Method: quicksort  Memory: 803kB
-                       ->  Nested Loop  (cost=1964.10..6075.12 rows=415 width=13) (actual time=13.571..48.375 rows=14034.50 loops=2)
-                             Buffers: shared hit=87680 read=848
-                             I/O Timings: shared read=8.859
-                             ->  Parallel Hash Join  (cost=1963.81..5929.73 rows=424 width=14) (actual time=13.533..23.731 rows=14313.00 loops=2)
+                       Sort Method: quicksort  Memory: 828kB
+                       Buffers: shared hit=88542
+                       Worker 0:  Sort Method: quicksort  Memory: 816kB
+                       ->  Nested Loop  (cost=1964.10..6075.12 rows=415 width=13) (actual time=7.201..42.223 rows=14034.50 loops=2)
+                             Buffers: shared hit=88528
+                             ->  Parallel Hash Join  (cost=1963.81..5929.73 rows=424 width=14) (actual time=7.165..17.513 rows=14313.00 loops=2)
                                    Hash Cond: (catalog_returns.cr_returned_date_sk = date_dim.d_date_sk)
-                                   Buffers: shared hit=3472 read=848
-                                   I/O Timings: shared read=8.859
-                                   ->  Parallel Seq Scan on catalog_returns  (cost=0.00..3743.45 rows=84745 width=18) (actual time=0.398..11.045 rows=72033.50 loops=2)
-                                         Buffers: shared hit=2048 read=848
-                                         I/O Timings: shared read=8.859
-                                   ->  Parallel Hash  (cost=1961.12..1961.12 rows=215 width=4) (actual time=2.562..2.563 rows=182.50 loops=2)
+                                   Buffers: shared hit=4320
+                                   ->  Parallel Seq Scan on catalog_returns  (cost=0.00..3743.45 rows=84745 width=18) (actual time=0.012..5.507 rows=72033.50 loops=2)
+                                         Buffers: shared hit=2896
+                                   ->  Parallel Hash  (cost=1961.12..1961.12 rows=215 width=4) (actual time=2.447..2.449 rows=182.50 loops=2)
                                          Buckets: 1024  Batches: 1  Memory Usage: 72kB
                                          Buffers: shared hit=1424
-                                         ->  Parallel Seq Scan on date_dim  (cost=0.00..1961.12 rows=215 width=4) (actual time=1.014..2.464 rows=182.50 loops=2)
+                                         ->  Parallel Seq Scan on date_dim  (cost=0.00..1961.12 rows=215 width=4) (actual time=1.096..2.395 rows=182.50 loops=2)
                                                Filter: (d_year = 2001)
                                                Rows Removed by Filter: 36342
                                                Buffers: shared hit=1424
@@ -40,26 +33,22 @@
                                    Index Cond: (ca_address_sk = catalog_returns.cr_returning_addr_sk)
                                    Index Searches: 28069
                                    Buffers: shared hit=84208
-   ->  Sort  (cost=12970.13..12970.15 rows=7 width=236) (actual time=31842.327..31842.334 rows=100.00 loops=1)
+   ->  Sort  (cost=12970.13..12970.15 rows=7 width=236) (actual time=32312.120..32312.127 rows=100.00 loops=1)
          Sort Key: customer.c_customer_id, customer.c_salutation, customer.c_first_name, customer.c_last_name, customer_address.ca_street_number, customer_address.ca_street_name, customer_address.ca_street_type, customer_address.ca_suite_number, customer_address.ca_city, customer_address.ca_county, customer_address.ca_zip, customer_address.ca_country, customer_address.ca_gmt_offset, customer_address.ca_location_type, ctr1.ctr_total_return
          Sort Method: quicksort  Memory: 74kB
-         Buffers: shared hit=86785 read=446
-         I/O Timings: shared read=4.343
-         ->  Nested Loop  (cost=0.58..12970.03 rows=7 width=236) (actual time=597.232..31841.821 rows=192.00 loops=1)
-               Buffers: shared hit=86779 read=446
-               I/O Timings: shared read=4.343
-               ->  Nested Loop  (cost=0.29..12885.20 rows=235 width=116) (actual time=71.264..31806.318 rows=6802.00 loops=1)
-                     Buffers: shared hit=66373 read=446
-                     I/O Timings: shared read=4.343
-                     ->  CTE Scan on customer_total_return ctr1  (cost=0.00..11248.34 rows=235 width=36) (actual time=71.233..31760.289 rows=6827.00 loops=1)
+         Buffers: shared hit=86009
+         ->  Nested Loop  (cost=0.58..12970.03 rows=7 width=236) (actual time=593.452..32311.588 rows=192.00 loops=1)
+               Buffers: shared hit=86003
+               ->  Nested Loop  (cost=0.29..12885.20 rows=235 width=116) (actual time=65.344..32270.642 rows=6802.00 loops=1)
+                     Buffers: shared hit=65597
+                     ->  CTE Scan on customer_total_return ctr1  (cost=0.00..11248.34 rows=235 width=36) (actual time=65.309..32220.777 rows=6827.00 loops=1)
                            Filter: (ctr_total_return > (SubPlan 2))
                            Rows Removed by Filter: 20771
                            Storage: Memory  Maximum Storage: 1333kB
-                           Buffers: shared hit=45967 read=446
-                           I/O Timings: shared read=4.343
+                           Buffers: shared hit=45191
                            SubPlan 2
-                             ->  Aggregate  (cost=15.90..15.91 rows=1 width=32) (actual time=1.148..1.148 rows=1.00 loops=27598)
-                                   ->  CTE Scan on customer_total_return ctr2  (cost=0.00..15.88 rows=4 width=32) (actual time=0.029..1.091 rows=804.30 loops=27598)
+                             ->  Aggregate  (cost=15.90..15.91 rows=1 width=32) (actual time=1.164..1.164 rows=1.00 loops=27598)
+                                   ->  CTE Scan on customer_total_return ctr2  (cost=0.00..15.88 rows=4 width=32) (actual time=0.029..1.106 rows=804.30 loops=27598)
                                          Filter: (ctr1.ctr_state = ctr_state)
                                          Rows Removed by Filter: 26794
                                          Storage: Memory  Maximum Storage: 1333kB
@@ -75,7 +64,7 @@
                      Buffers: shared hit=20406
  Planning:
    Buffers: shared hit=411
- Planning Time: 1.444 ms
- Execution Time: 31842.677 ms
-(77 rows)
+ Planning Time: 1.382 ms
+ Execution Time: 32312.507 ms
+(66 rows)
 

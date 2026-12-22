@@ -44,7 +44,12 @@ relation has been planned (`UPPERREL_FINAL`):
    nodes in each node's target list and qualifiers.
 2. For each candidate it builds a `Memoize` path over the subplan's chosen path,
    keyed on the correlation parameters, and estimates its rescan cost using the
-   same model core uses for nested-loop Memoize.
+   same model core uses for nested-loop Memoize. Where core has no statistics
+   for a key — typically a column of a CTE or subquery grouped by several
+   columns, which PostgreSQL 18 and older do not look through — the extension
+   traces the key to the column it is taken from and uses that column's number
+   of distinct values as an upper bound, instead of assuming that every call
+   brings a new key.
 3. If memoization is predicted to win (or `force_memoize_subplan` is on), it
    swaps the plan the `SubPlan` points to — addressed by `plan_id` in the global
    subplans list — for the `Memoize`-capped plan. The `SubPlan` node itself is

@@ -40,6 +40,7 @@
 #include "parser/parse_collate.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_oper.h"
+#include "parser/parsetree.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -445,6 +446,163 @@ get_expr_width(const Node *expr)
 }
 
 /*
+ * Find the planner subroot of a subquery or non-recursive CTE that the Var
+ * refers to, or NULL. The CTE lookup follows examine_simple_variable(), but
+ * gives up quietly where core would throw an error.
+ */
+static PlannerInfo *
+subquery_subroot(PlannerInfo *root, Var *var)
+{
+	RangeTblEntry *rte = planner_rt_fetch(var->varno, root);
+
+	if (rte->rtekind == RTE_SUBQUERY && !rte->inh && !rte->security_barrier)
+	{
+		RelOptInfo *rel = root->simple_rel_array[var->varno];
+
+		return rel ? rel->subroot : NULL;
+	}
+
+	if (rte->rtekind == RTE_CTE && !rte->self_reference)
+	{
+		PlannerInfo *cteroot = root;
+		Index		levelsup = rte->ctelevelsup;
+		ListCell   *lc;
+		int			ndx = 0;
+		int			plan_id;
+
+		while (levelsup-- > 0)
+		{
+			cteroot = cteroot->parent_root;
+			if (cteroot == NULL)
+				return NULL;
+		}
+
+		foreach(lc, cteroot->parse->cteList)
+		{
+			CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+			if (strcmp(cte->ctename, rte->ctename) == 0)
+				break;
+			ndx++;
+		}
+		if (lc == NULL || ndx >= list_length(cteroot->cte_plan_ids))
+			return NULL;
+
+		plan_id = list_nth_int(cteroot->cte_plan_ids, ndx);
+		if (plan_id <= 0 || plan_id > list_length(root->glob->subroots))
+			return NULL;
+
+		return (PlannerInfo *) list_nth(root->glob->subroots, plan_id - 1);
+	}
+
+	return NULL;
+}
+
+/*
+ * Estimate the number of distinct values of an expression, looking through
+ * grouped subqueries and CTEs.
+ *
+ * Up to PostgreSQL 18, examine_simple_variable() follows a Var into a
+ * subquery or a non-recursive CTE, but stops at a GROUP BY or DISTINCT unless
+ * the column is the only grouping column: frequencies, MCVs and histograms of
+ * a grouping column do not survive grouping. The set of its values does, though. A plain column of a
+ * subquery output, grouped or not, can only carry values of the column it is
+ * taken from, so the number of distinct values of that column is an upper
+ * bound for it. That is exactly what Memoize costing needs, and it is what
+ * makes a cache keyed on, say, a state column of a grouped CTE look as good as
+ * it is.
+ *
+ * Returns -1 if the expression cannot be traced to a column with statistics.
+ */
+static double
+ndistinct_through_subqueries(PlannerInfo *root, Node *expr, int depth)
+{
+	Var		   *var;
+	PlannerInfo *subroot;
+	Query	   *subquery;
+	TargetEntry *ste;
+	RelOptInfo *rel;
+	VariableStatData vardata;
+	double		nd;
+	bool		isdefault;
+
+	while (expr && IsA(expr, RelabelType))
+		expr = (Node *) ((RelabelType *) expr)->arg;
+
+	/* Recursion depth is bounded by query nesting; this is just a guard */
+	if (depth > 16 || expr == NULL || !IsA(expr, Var))
+		return -1;
+
+	var = (Var *) expr;
+	if (var->varlevelsup != 0 || var->varattno <= 0 ||
+		var->varno < 1 || var->varno >= root->simple_rel_array_size)
+		return -1;
+
+	subroot = subquery_subroot(root, var);
+	if (subroot == NULL)
+		return -1;
+
+	subquery = subroot->parse;
+	if (subquery->setOperations || subquery->groupingSets)
+		return -1;
+
+	ste = get_tle_by_resno(subquery->returningList ?
+						   subquery->returningList : subquery->targetList,
+						   var->varattno);
+	if (ste == NULL || ste->resjunk)
+		return -1;
+
+	examine_variable(subroot, (Node *) ste->expr, 0, &vardata);
+	nd = get_variable_numdistinct(&vardata, &isdefault);
+	ReleaseVariableStats(vardata);
+
+	if (isdefault)
+		nd = ndistinct_through_subqueries(subroot, (Node *) ste->expr, depth + 1);
+	if (nd <= 0)
+		return -1;
+
+	/* The subquery cannot return more distinct values than rows */
+	rel = root->simple_rel_array[var->varno];
+	if (rel != NULL && rel->tuples > 0)
+		nd = Min(nd, rel->tuples);
+
+	return nd;
+}
+
+/*
+ * The number of distinct combinations of the given expressions when the core
+ * estimator had no statistics for some of them, or -1. Each expression is
+ * estimated on its own, the result is their product.
+ */
+static double
+ndistinct_fallback(PlannerInfo *root, List *exprs)
+{
+	ListCell   *lc;
+	double		result = 1.0;
+
+	foreach(lc, exprs)
+	{
+		Node	   *expr = (Node *) lfirst(lc);
+		VariableStatData vardata;
+		double		nd;
+		bool		isdefault;
+
+		examine_variable(root, expr, 0, &vardata);
+		nd = get_variable_numdistinct(&vardata, &isdefault);
+		ReleaseVariableStats(vardata);
+
+		if (isdefault)
+			nd = ndistinct_through_subqueries(root, expr, 0);
+		if (nd <= 0)
+			return -1;
+
+		result *= nd;
+	}
+
+	return result;
+}
+
+/*
  * cost_memoize_rescan
  *	  Determines the estimated cost of rescanning a Memoize node.
  *
@@ -502,9 +660,20 @@ cost_memoize_rescan(PlannerInfo *root, MemoizePath *mpath,
 	ndistinct = estimate_num_groups(root, exprs, calls, NULL,
 									&estinfo);
 
-	/* TODO: rethink this place */
+	/*
+	 * Core assumes every call brings a new key when the number of distinct
+	 * keys is unknown. Before giving up the same way, try to trace the keys
+	 * to columns with statistics through grouped subqueries and CTEs: a
+	 * correlated subquery is often keyed on a column of a grouped CTE.
+	 */
 	if ((estinfo.flags & SELFLAG_USED_DEFAULT) != 0)
-		ndistinct = calls;
+	{
+		double		nd = ndistinct_fallback(root, exprs);
+
+		elog(DEBUG5, "SubPlan Memoization: no statistics for the cache key, traced ndistinct = %.0f, calls = %.0f",
+			 nd, calls);
+		ndistinct = (nd > 0) ? Max(Min(nd, calls), 1.0) : calls;
+	}
 
 	/*
 	 * Since we've already estimated the maximum number of entries we can

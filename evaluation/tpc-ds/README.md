@@ -18,10 +18,10 @@ from exactly the procedure described at the end of this page.
 
 | query | without | with pg_middleout | speed-up | SubPlan executions: calls → misses (cache key) |
 |---|---:|---:|---:|---|
-| q01 | 117 767 ms | 128 ms | ×917 | 50 441 → 7 (`ctr_store_sk`) |
-| q06 | 78 951 ms | 398 ms | ×198 | 25 904 → 11 (`i_category`) |
-| q30 | 7 334 ms | 89 ms | ×83 | 13 143 → 52 (`ctr_state`) |
-| q81 | 31 843 ms | 152 ms | ×209 | 27 598 → 52 (`ctr_state`) |
+| q01 | 117 392 ms | 126 ms | ×930 | 50 441 → 7 (`ctr_store_sk`) |
+| q06 | 81 275 ms | 433 ms | ×188 | 25 904 → 11 (`i_category`) |
+| q30 | 7 442 ms | 92 ms | ×81 | 13 143 → 52 (`ctr_state`) |
+| q81 | 32 313 ms | 152 ms | ×212 | 27 598 → 52 (`ctr_state`) |
 
 Without the extension each call of the `SubPlan` rescans its source: the CTE
 `customer_total_return` in q01, q30 and q81, the table `item` in q06. With
@@ -36,24 +36,47 @@ correlation column, so the source is scanned once per distinct key (7 stores,
 | q30 | `avg(ctr_total_return) * 1.2` over web returns for the same state | `ctr1.ctr_state` |
 | q81 | `avg(ctr_total_return) * 1.2` over catalog returns for the same state | `ctr1.ctr_state` |
 
-## Why q01, q30 and q81 need `force_memoize_subplan`
+## How the cost model finds these plans
 
-`pg_middleout` chooses memoization by cost, and for q06 it does so on its own:
-the estimated cost of the subplans drops from 27.2 million to 15.4 thousand.
+`pg_middleout` chooses memoization by cost, using the same Memoize cost model
+core PostgreSQL uses for nested-loop
+[Memoize](https://www.postgresql.org/docs/current/runtime-config-query.html#GUC-ENABLE-MEMOIZE):
+the expected number of calls and the number of distinct cache keys give the
+hit ratio. All four plans above are chosen this way, with no forcing.
 
-In q01, q30 and q81 the cache key is a column of a CTE. A CTE output column has
-no statistics, so the number of distinct keys is unknown. In that case the
-Memoize cost model — the same one core PostgreSQL uses for nested-loop
-[Memoize](https://www.postgresql.org/docs/current/runtime-config-query.html#GUC-ENABLE-MEMOIZE) —
-assumes every key is distinct, expects no cache hits, and the memoized plan
-comes out slightly more expensive than the plain one (for q01: 43 570 against
-43 517). The runs in `explain/` therefore set
-`pg_middleout.force_memoize_subplan = on` for these three queries (a
-superuser-only setting). The number of calls is underestimated too: the planner
-expects 1 390 calls in q01, and 50 441 happen.
+In q06 the cache key `i.i_category` is a table column with statistics, and the
+estimated cost of the subplan calls drops from 27.2 million to 15.4 thousand.
 
-Teaching the cost model to look through a CTE column to the column it was
-computed from would let the extension pick these plans without forcing.
+In q01, q30 and q81 the cache key is a column of a CTE that is grouped by two
+columns:
+
+```sql
+with customer_total_return as (
+  select sr_customer_sk as ctr_customer_sk, sr_store_sk as ctr_store_sk, ...
+  from store_returns, date_dim where ...
+  group by sr_customer_sk, sr_store_sk)
+```
+
+Up to PostgreSQL 18 the statistics lookup follows a column into a CTE or a
+subquery, but stops at a `GROUP BY` with more than one grouping column. The
+number of distinct keys is then unknown, the cost model assumes that every
+call brings a new key, and memoization looks useless. Yet a grouping column
+can only carry the values of the column it is taken from, so that column's
+number of distinct values is a safe upper bound. When core finds no
+statistics, `pg_middleout` traces the key through grouped CTEs and subqueries
+to such a column (`store_returns.sr_store_sk`, `customer_address.ca_state`)
+and uses its number of distinct values:
+
+| query | estimated cost of the subplan calls: plain → memoized |
+|---|---|
+| q01 | 43 517 → 209 |
+| q30 | 2 442 → 385 |
+| q81 | 11 232 → 823 |
+
+The number of calls is still underestimated — the planner expects 1 390 calls
+in q01, and 50 441 happen — but with seven distinct keys memoization wins
+either way. The PostgreSQL development branch looks through grouping columns
+on its own, so there the extension gets these statistics from core.
 
 ## Files
 
