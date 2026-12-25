@@ -1,0 +1,541 @@
+--
+-- KeyedLookup: a correlated SubPlan is decorrelated, executed once and hashed
+-- by its correlation keys.
+--
+-- Each explained case is followed by the executed one, as in the other tests.
+--
+LOAD 'pg_middleout';
+-- Isolate KeyedLookup from Memoize
+SET pg_middleout.memoize_subplan = 'off';
+SET pg_middleout.force_keyed_lookup = 'on';
+SET random_page_cost = 4.0;
+CREATE TABLE kl_posts (id int, owner int, score int, tag text);
+INSERT INTO kl_posts
+  SELECT g, g % 4, g % 5, 't' || (g % 3) FROM generate_series(1, 12) g;
+INSERT INTO kl_posts VALUES (NULL, 0, 0, NULL);
+CREATE TABLE kl_comments (id int, postid int, bigpost bigint, tag text);
+INSERT INTO kl_comments
+  SELECT g, g % 8, g % 8, 't' || (g % 2) FROM generate_series(1, 40) g;
+INSERT INTO kl_comments VALUES (100, NULL, NULL, NULL);
+ANALYZE kl_posts, kl_comments;
+-- Plain aggregate: a missing key gets count(*) over an empty input
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id) AS n
+FROM kl_posts p ORDER BY p.id;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Sort
+   Sort Key: p.id
+   ->  Seq Scan on kl_posts p
+         SubPlan expr_1
+           ->  Custom Scan (KeyedLookup)
+                 Lookup Key: p.id
+                 Miss Result: evaluate subplan once
+                 ->  HashAggregate
+                       Group Key: c_1.postid
+                       ->  Seq Scan on kl_comments c_1
+                 ->  Aggregate
+                       ->  Seq Scan on kl_comments c
+                             Filter: (postid = p.id)
+(13 rows)
+
+SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id) AS n
+FROM kl_posts p ORDER BY p.id;
+ id | n 
+----+---
+  1 | 5
+  2 | 5
+  3 | 5
+  4 | 5
+  5 | 5
+  6 | 5
+  7 | 5
+  8 | 0
+  9 | 0
+ 10 | 0
+ 11 | 0
+ 12 | 0
+    | 0
+(13 rows)
+
+-- The original plan runs once, for the first miss
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id) AS n
+FROM kl_posts p;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Seq Scan on kl_posts p (actual rows=13.00 loops=1)
+   SubPlan expr_1
+     ->  Custom Scan (KeyedLookup) (actual rows=1.00 loops=13)
+           Lookup Key: p.id
+           Miss Result: evaluate subplan once
+           Stored Rows: 8
+           Hits: 7
+           Misses: 6
+           ->  HashAggregate (actual rows=9.00 loops=1)
+                 Group Key: c_1.postid
+                 Batches: 1  Memory Usage: 32kB
+                 ->  Seq Scan on kl_comments c_1 (actual rows=41.00 loops=1)
+           ->  Aggregate (actual rows=1.00 loops=1)
+                 ->  Seq Scan on kl_comments c (actual rows=0.00 loops=1)
+                       Filter: (postid = p.id)
+                       Rows Removed by Filter: 41
+(16 rows)
+
+-- A grouped subquery has no row for a missing key
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT sum(c.id) FROM kl_comments c WHERE c.postid = p.id
+              GROUP BY c.postid) AS s
+FROM kl_posts p ORDER BY p.id;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Sort
+   Sort Key: p.id
+   ->  Seq Scan on kl_posts p
+         SubPlan expr_1
+           ->  Custom Scan (KeyedLookup)
+                 Lookup Key: p.id
+                 Miss Result: empty
+                 ->  Subquery Scan on keyed_lookup
+                       ->  HashAggregate
+                             Group Key: c.postid
+                             ->  Seq Scan on kl_comments c
+(11 rows)
+
+SELECT p.id, (SELECT sum(c.id) FROM kl_comments c WHERE c.postid = p.id
+              GROUP BY c.postid) AS s
+FROM kl_posts p ORDER BY p.id;
+ id |  s  
+----+-----
+  1 |  85
+  2 |  90
+  3 |  95
+  4 | 100
+  5 | 105
+  6 | 110
+  7 | 115
+  8 |    
+  9 |    
+ 10 |    
+ 11 |    
+ 12 |    
+    |    
+(13 rows)
+
+-- No aggregation: rows are returned as they are
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT c.tag FROM kl_comments c WHERE c.id = p.id) AS ctag
+FROM kl_posts p ORDER BY p.id;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Sort
+   Sort Key: p.id
+   ->  Seq Scan on kl_posts p
+         SubPlan expr_1
+           ->  Custom Scan (KeyedLookup)
+                 Lookup Key: p.id
+                 Miss Result: empty
+                 ->  Seq Scan on kl_comments c
+(8 rows)
+
+SELECT p.id, (SELECT c.tag FROM kl_comments c WHERE c.id = p.id) AS ctag
+FROM kl_posts p ORDER BY p.id;
+ id | ctag 
+----+------
+  1 | t1
+  2 | t0
+  3 | t1
+  4 | t0
+  5 | t1
+  6 | t0
+  7 | t1
+  8 | t0
+  9 | t1
+ 10 | t0
+ 11 | t1
+ 12 | t0
+    | 
+(13 rows)
+
+-- An expression on the outer side is not a key
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT c.tag FROM kl_comments c WHERE c.id = p.id * 3)
+FROM kl_posts p;
+             QUERY PLAN              
+-------------------------------------
+ Seq Scan on kl_posts p
+   SubPlan expr_1
+     ->  Seq Scan on kl_comments c
+           Filter: (id = (p.id * 3))
+(4 rows)
+
+-- More than one row is an error only for a key that is asked for
+SELECT p.id, (SELECT c.id FROM kl_comments c WHERE c.postid = p.id)
+FROM kl_posts p WHERE p.id > 8 ORDER BY p.id;
+ id | id 
+----+----
+  9 |   
+ 10 |   
+ 11 |   
+ 12 |   
+(4 rows)
+
+SELECT p.id, (SELECT c.id FROM kl_comments c WHERE c.postid = p.id)
+FROM kl_posts p WHERE p.id = 3;
+ERROR:  more than one row returned by a subquery used as an expression
+-- EXISTS over groups: core can't turn it into a hashed SubPlan
+EXPLAIN (COSTS OFF)
+SELECT p.id FROM kl_posts p
+WHERE EXISTS (SELECT 1 FROM kl_comments c WHERE c.postid = p.id AND c.id > 20
+              GROUP BY c.tag HAVING count(*) > 2)
+   OR p.owner = 0
+ORDER BY p.id;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Sort
+   Sort Key: p.id
+   ->  Seq Scan on kl_posts p
+         Filter: (EXISTS(SubPlan exists_1) OR (owner = 0))
+         SubPlan exists_1
+           ->  Custom Scan (KeyedLookup)
+                 Lookup Key: p.id
+                 Miss Result: empty
+                 ->  Subquery Scan on keyed_lookup
+                       ->  HashAggregate
+                             Group Key: c.tag, c.postid
+                             Filter: (count(*) > 2)
+                             ->  Seq Scan on kl_comments c
+                                   Filter: (id > 20)
+(14 rows)
+
+SELECT p.id FROM kl_posts p
+WHERE EXISTS (SELECT 1 FROM kl_comments c WHERE c.postid = p.id AND c.id > 20
+              GROUP BY c.tag HAVING count(*) > 2)
+   OR p.owner = 0
+ORDER BY p.id;
+ id 
+----
+  4
+  5
+  6
+  7
+  8
+ 12
+   
+(7 rows)
+
+-- Correlated IN
+EXPLAIN (COSTS OFF)
+SELECT p.id FROM kl_posts p
+WHERE p.score IN (SELECT c.id FROM kl_comments c WHERE c.postid = p.owner)
+   OR p.id = 1
+ORDER BY p.id;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Sort
+   Sort Key: p.id
+   ->  Seq Scan on kl_posts p
+         Filter: ((ANY (score = (SubPlan any_1).col1)) OR (id = 1))
+         SubPlan any_1
+           ->  Custom Scan (KeyedLookup)
+                 Lookup Key: p.owner
+                 Miss Result: empty
+                 ->  Seq Scan on kl_comments c
+(9 rows)
+
+SELECT p.id FROM kl_posts p
+WHERE p.score IN (SELECT c.id FROM kl_comments c WHERE c.postid = p.owner)
+   OR p.id = 1
+ORDER BY p.id;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+-- ARRAY keeps the order of the rows within a key
+EXPLAIN (COSTS OFF)
+SELECT p.id, ARRAY(SELECT c.id FROM kl_comments c WHERE c.postid = p.id
+                   ORDER BY c.id DESC) AS ids
+FROM kl_posts p ORDER BY p.id;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Sort
+   Sort Key: p.id
+   ->  Seq Scan on kl_posts p
+         SubPlan array_1
+           ->  Custom Scan (KeyedLookup)
+                 Lookup Key: p.id
+                 Miss Result: empty
+                 ->  Sort
+                       Sort Key: c.id DESC
+                       ->  Seq Scan on kl_comments c
+(10 rows)
+
+SELECT p.id, ARRAY(SELECT c.id FROM kl_comments c WHERE c.postid = p.id
+                   ORDER BY c.id DESC) AS ids
+FROM kl_posts p ORDER BY p.id;
+ id |       ids       
+----+-----------------
+  1 | {33,25,17,9,1}
+  2 | {34,26,18,10,2}
+  3 | {35,27,19,11,3}
+  4 | {36,28,20,12,4}
+  5 | {37,29,21,13,5}
+  6 | {38,30,22,14,6}
+  7 | {39,31,23,15,7}
+  8 | {}
+  9 | {}
+ 10 | {}
+ 11 | {}
+ 12 | {}
+    | {}
+(13 rows)
+
+-- Two keys, one of them an expression; the rest of WHERE stays in place
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT count(*) FROM kl_comments c
+              WHERE c.postid = p.id AND c.id % 4 = p.owner AND c.id > 5) AS n
+FROM kl_posts p ORDER BY p.id;
+                                         QUERY PLAN                                          
+---------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: p.id
+   ->  Seq Scan on kl_posts p
+         SubPlan expr_1
+           ->  Custom Scan (KeyedLookup)
+                 Lookup Key: p.id, p.owner
+                 Miss Result: evaluate subplan once
+                 ->  HashAggregate
+                       Group Key: c_1.postid, (c_1.id % 4)
+                       ->  Seq Scan on kl_comments c_1
+                             Filter: (id > 5)
+                 ->  Aggregate
+                       ->  Seq Scan on kl_comments c
+                             Filter: ((id > 5) AND (postid = p.id) AND ((id % 4) = p.owner))
+(14 rows)
+
+SELECT p.id, (SELECT count(*) FROM kl_comments c
+              WHERE c.postid = p.id AND c.id % 4 = p.owner AND c.id > 5) AS n
+FROM kl_posts p ORDER BY p.id;
+ id | n 
+----+---
+  1 | 4
+  2 | 4
+  3 | 4
+  4 | 4
+  5 | 4
+  6 | 5
+  7 | 5
+  8 | 0
+  9 | 0
+ 10 | 0
+ 11 | 0
+ 12 | 0
+    | 0
+(13 rows)
+
+-- Cross-type key: bigint = integer
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT max(c.id) FROM kl_comments c WHERE c.bigpost = p.id) AS m
+FROM kl_posts p ORDER BY p.id;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Sort
+   Sort Key: p.id
+   ->  Seq Scan on kl_posts p
+         SubPlan expr_1
+           ->  Custom Scan (KeyedLookup)
+                 Lookup Key: p.id
+                 Miss Result: evaluate subplan once
+                 ->  HashAggregate
+                       Group Key: c_1.bigpost
+                       ->  Seq Scan on kl_comments c_1
+                 ->  Aggregate
+                       ->  Seq Scan on kl_comments c
+                             Filter: (bigpost = p.id)
+(13 rows)
+
+SELECT p.id, (SELECT max(c.id) FROM kl_comments c WHERE c.bigpost = p.id) AS m
+FROM kl_posts p ORDER BY p.id;
+ id | m  
+----+----
+  1 | 33
+  2 | 34
+  3 | 35
+  4 | 36
+  5 | 37
+  6 | 38
+  7 | 39
+  8 |   
+  9 |   
+ 10 |   
+ 11 |   
+ 12 |   
+    |   
+(13 rows)
+
+-- Text key
+SELECT p.tag, (SELECT count(*) FROM kl_comments c WHERE c.tag = p.tag) AS n
+FROM kl_posts p GROUP BY p.tag ORDER BY p.tag;
+ tag | n  
+-----+----
+ t0  | 20
+ t1  | 20
+ t2  |  0
+     |  0
+(4 rows)
+
+-- A sublink inside the decorrelated query gets a later plan_id
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT count(*) FROM kl_comments c
+              WHERE c.postid = p.id
+                AND c.id IN (SELECT id FROM kl_posts WHERE score = 1)) AS n
+FROM kl_posts p ORDER BY p.id;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Sort
+   Sort Key: p.id
+   ->  Seq Scan on kl_posts p
+         SubPlan expr_1
+           ->  Custom Scan (KeyedLookup)
+                 Lookup Key: p.id
+                 Miss Result: evaluate subplan once
+                 ->  HashAggregate
+                       Group Key: c_1.postid
+                       ->  Hash Semi Join
+                             Hash Cond: (c_1.id = kl_posts_1.id)
+                             ->  Seq Scan on kl_comments c_1
+                             ->  Hash
+                                   ->  Seq Scan on kl_posts kl_posts_1
+                                         Filter: (score = 1)
+                 ->  Aggregate
+                       ->  Hash Semi Join
+                             Hash Cond: (c.id = kl_posts.id)
+                             ->  Seq Scan on kl_comments c
+                                   Filter: (postid = p.id)
+                             ->  Hash
+                                   ->  Seq Scan on kl_posts
+                                         Filter: (score = 1)
+(23 rows)
+
+SELECT p.id, (SELECT count(*) FROM kl_comments c
+              WHERE c.postid = p.id
+                AND c.id IN (SELECT id FROM kl_posts WHERE score = 1)) AS n
+FROM kl_posts p ORDER BY p.id;
+ id | n 
+----+---
+  1 | 1
+  2 | 0
+  3 | 1
+  4 | 0
+  5 | 0
+  6 | 1
+  7 | 0
+  8 | 0
+  9 | 0
+ 10 | 0
+ 11 | 0
+ 12 | 0
+    | 0
+(13 rows)
+
+--
+-- Not applied
+--
+-- Correlation by inequality
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid < p.id)
+FROM kl_posts p;
+               QUERY PLAN                
+-----------------------------------------
+ Seq Scan on kl_posts p
+   SubPlan expr_1
+     ->  Aggregate
+           ->  Seq Scan on kl_comments c
+                 Filter: (postid < p.id)
+(5 rows)
+
+-- LIMIT works across keys
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT c.id FROM kl_comments c WHERE c.postid = p.id
+              ORDER BY c.id LIMIT 1)
+FROM kl_posts p;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Seq Scan on kl_posts p
+   SubPlan expr_1
+     ->  Limit
+           ->  Sort
+                 Sort Key: c.id
+                 ->  Seq Scan on kl_comments c
+                       Filter: (postid = p.id)
+(7 rows)
+
+-- Volatile functions
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT count(*) FROM kl_comments c
+              WHERE c.postid = p.id AND random() >= 0)
+FROM kl_posts p;
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Seq Scan on kl_posts p
+   SubPlan expr_1
+     ->  Aggregate
+           ->  Seq Scan on kl_comments c
+                 Filter: ((postid = p.id) AND (random() >= '0'::double precision))
+(5 rows)
+
+-- The target list could fail for rows of other keys (int4pl can overflow)
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT c.id + 1 FROM kl_comments c WHERE c.id = p.id)
+FROM kl_posts p;
+            QUERY PLAN             
+-----------------------------------
+ Seq Scan on kl_posts p
+   SubPlan expr_1
+     ->  Seq Scan on kl_comments c
+           Filter: (id = p.id)
+(4 rows)
+
+-- HAVING over a plain aggregate: a rejected group is not a missing key
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id
+              HAVING count(*) < 5)
+FROM kl_posts p;
+               QUERY PLAN                
+-----------------------------------------
+ Seq Scan on kl_posts p
+   SubPlan expr_1
+     ->  Aggregate
+           Filter: (count(*) < 5)
+           ->  Seq Scan on kl_comments c
+                 Filter: (postid = p.id)
+(6 rows)
+
+-- References to the grandparent query
+EXPLAIN (COSTS OFF)
+SELECT p.id FROM kl_posts p
+WHERE p.score = (SELECT max(q.score) FROM kl_posts q
+                 WHERE q.owner = p.owner
+                   AND EXISTS (SELECT 1 FROM kl_comments c
+                               WHERE c.postid = q.id AND c.id = p.id));
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Seq Scan on kl_posts p
+   Filter: (score = (SubPlan expr_1))
+   SubPlan expr_1
+     ->  Aggregate
+           ->  Hash Semi Join
+                 Hash Cond: (q.id = c.postid)
+                 ->  Seq Scan on kl_posts q
+                       Filter: (owner = p.owner)
+                 ->  Hash
+                       ->  Seq Scan on kl_comments c
+                             Filter: (id = p.id)
+(11 rows)
+
+RESET pg_middleout.force_keyed_lookup;
+RESET pg_middleout.memoize_subplan;
+DROP TABLE kl_posts, kl_comments;

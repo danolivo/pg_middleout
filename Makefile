@@ -1,9 +1,9 @@
 # contrib/pg_middleout/Makefile
 
 MODULE_big = pg_middleout
-OBJS = pg_middleout.o
+OBJS = pg_middleout.o keyed_lookup.o
 
-REGRESS = memoize_subplan memoize_costing memoize_calls
+REGRESS = memoize_subplan memoize_costing memoize_calls keyed_lookup
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config

@@ -123,3 +123,69 @@ To stay correct and conservative, a subplan is **skipped** when it:
 This is an early-stage feature; thorough testing is recommended before relying
 on it in production, which is why `force_memoize_subplan` is restricted to
 superusers.
+
+## KeyedLookup (experimental)
+
+`Memoize` only helps when correlation values repeat. When every outer row
+brings a new key, a correlated subquery is still executed once per row, and
+each execution may scan the whole inner table. `KeyedLookup` computes the
+subquery once for all keys instead: it removes the correlation clauses, adds
+the correlated expressions to the output (and to `GROUP BY`, if the subquery
+aggregates), runs that query once and hashes its rows by those expressions.
+Each call of the `SubPlan` then becomes a hash lookup.
+
+```sql
+SET pg_middleout.force_keyed_lookup = on;
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT count(*) FROM comments c WHERE c.postid = p.id)
+FROM posts p;
+--  Seq Scan on posts p
+--    SubPlan expr_1
+--      ->  Custom Scan (KeyedLookup)
+--            Lookup Key: p.id
+--            Miss Result: evaluate subplan once
+--            ->  HashAggregate
+--                  Group Key: c_1.postid
+--                  ->  Seq Scan on comments c_1
+--            ->  Aggregate
+--                  ->  Seq Scan on comments c
+--                        Filter: (postid = p.id)
+```
+
+The second child is the original plan. It is kept only for a plain aggregate
+(no `GROUP BY`), which returns a row even for a key with no rows: `count(*)`
+over an empty input is 0. On the first missing key the original plan is
+executed once, and its answer is reused for every other missing key.
+
+So far the node is applied unconditionally, without any costing, to every
+eligible `SubPlan` when `pg_middleout.force_keyed_lookup` (`SUSET`, default
+`off`) is on. It takes precedence over `Memoize`. It is meant for testing.
+
+A subquery is eligible when:
+
+- every reference to the parent query is a top-level `WHERE` clause
+  `inner_expr = outer_column` with a strict, hashable equality operator
+  (cross-type operators such as `bigint = integer` work), and nothing
+  references query levels above the parent;
+- it has no `LIMIT`/`OFFSET`, `DISTINCT`, window functions, grouping sets,
+  set operations, set-returning functions in the target list, `FOR UPDATE` or
+  volatile functions;
+- its target list and `HAVING` can't fail for the rows of other keys: they
+  may only use leakproof functions and operators and built-in aggregates. A
+  cast such as `relname::regclass` may succeed for the rows the correlated
+  query looks at and fail for the others;
+- a plain aggregate has no `HAVING` (a group rejected by `HAVING` can't be
+  told apart from a missing key);
+- with aggregation, the key's default equality must be compatible with the
+  correlation operator, and the collations must be deterministic.
+
+The rows of a key are kept in the order the decorrelated plan produced them,
+so `ARRAY(SELECT ... ORDER BY ...)` keeps its order. A scalar subquery that
+returns more than one row for a key still fails, but only when that key is
+looked up.
+
+Unlike decorrelation in DuckDB, which first collects the keys present on the
+outer side, `KeyedLookup` computes the subquery for all keys. That is wasted
+work when the outer side is small and the inner table is large. Choosing
+between a plain `SubPlan`, `Memoize` and `KeyedLookup` by cost is the next
+step.
