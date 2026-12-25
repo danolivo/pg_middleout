@@ -1,0 +1,61 @@
+--
+-- How many times a SubPlan runs depends on where it sits in the plan: once per
+-- row emitted for a target-list subplan, once per examined row for a qual, and
+-- once more for every rescan of the inner side of a Nested Loop. The shapes
+-- below are those of TPC-H Q17: each line refers to a part, and the subplan
+-- computes an aggregate over all lines of the same part.
+--
+LOAD 'pg_middleout';
+SET pg_middleout.memoize_subplan = 'on';
+SET pg_middleout.force_memoize_subplan = 'off';
+SET max_parallel_workers_per_gather = 0;
+
+CREATE TABLE parts (id int PRIMARY KEY, kind int);
+CREATE TABLE lines (pid int, qty int);
+INSERT INTO parts SELECT i, i % 10 FROM generate_series(1, 1000) AS i;
+INSERT INTO lines SELECT i % 1000 + 1, (i / 1000) % 50 FROM generate_series(1, 30000) AS i;
+CREATE INDEX lines_pid_idx ON lines (pid) INCLUDE (qty);
+VACUUM ANALYZE parts, lines;
+
+-- A parameterised index scan of lines enforces the join clause holding the
+-- SubPlan: it is not in baserestrictinfo or in any join's joinrestrictinfo,
+-- but in the scan's ppi_clauses. 100 parts, 30 lines each: memoize.
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+EXPLAIN (COSTS OFF)
+SELECT sum(l.qty) FROM parts p JOIN lines l ON l.pid = p.id
+WHERE p.kind = 1
+  AND l.qty < (SELECT 0.5 * avg(l2.qty) FROM lines l2 WHERE l2.pid = p.id);
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+
+-- The same clause as the Join Filter of a hash join: the subplan runs once
+-- per joined row, not once: memoize.
+SET enable_indexscan = off;
+SET enable_bitmapscan = off;
+SET enable_indexonlyscan = off;
+EXPLAIN (COSTS OFF)
+SELECT sum(l.qty) FROM parts p JOIN lines l ON l.pid = p.id
+WHERE p.kind = 1
+  AND l.qty < (SELECT 0.5 * avg(l2.qty) FROM lines l2 WHERE l2.pid = p.id);
+RESET enable_indexscan;
+RESET enable_bitmapscan;
+RESET enable_indexonlyscan;
+
+-- The key is unique in the scanned table: every call brings a new key, no
+-- Memoize.
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM parts p
+WHERE p.kind < (SELECT count(*) FROM lines l WHERE l.pid = p.id);
+
+-- Memoization must not change the result
+SELECT sum(l.qty) FROM parts p JOIN lines l ON l.pid = p.id
+WHERE p.kind = 1
+  AND l.qty < (SELECT 0.5 * avg(l2.qty) FROM lines l2 WHERE l2.pid = p.id);
+SET pg_middleout.memoize_subplan = 'off';
+SELECT sum(l.qty) FROM parts p JOIN lines l ON l.pid = p.id
+WHERE p.kind = 1
+  AND l.qty < (SELECT 0.5 * avg(l2.qty) FROM lines l2 WHERE l2.pid = p.id);
+RESET pg_middleout.memoize_subplan;
+
+DROP TABLE lines, parts;

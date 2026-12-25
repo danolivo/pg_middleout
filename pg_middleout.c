@@ -31,6 +31,7 @@
 #include "catalog/pg_operator.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/clauses.h"	/* contain_subplans */
 #include "optimizer/cost.h" /* enable_memoize */
 #include "optimizer/optimizer.h"
 #include "optimizer/paths.h"
@@ -88,6 +89,9 @@ static void upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
  * root				the top query's PlannerInfo.
  * calls			current estimate of how many times the SubPlan under
  *					inspection will be executed (drives the Memoize costing).
+ * loops			how many times the path node being visited is executed: the
+ *					product of the outer row counts of the Nested Loops above it
+ *					and of the parallel divisor of a Gather above it.
  * visited_targets	PathTargets already probed, so a target shared by several
  *					paths is not processed twice.
  */
@@ -95,6 +99,7 @@ typedef struct PathWalkerCtx
 {
 	PlannerInfo *root;
 	double		calls;
+	double		loops;
 	List	   *visited_targets;
 }			PathWalkerCtx;
 
@@ -989,8 +994,8 @@ memoize_subplan_walker(Node *node, void *context)
 			elog(DEBUG5, "SubPlan Memoization costing: calls = %.0lf, current cost: %.4lf, memoized cost: %.4lf",
 				 MEMOIZE_EST_CALLS(mpath), curcost, rescan_startup_cost + ctx->calls * rescan_total_cost);
 
-			if (curcost < rescan_startup_cost + ctx->calls * rescan_total_cost)
-				/* Refuse memoising, go forth */
+			if (curcost <= rescan_startup_cost + ctx->calls * rescan_total_cost)
+				/* No gain: refuse memoising, go forth */
 				return false;
 		}
 
@@ -1025,27 +1030,83 @@ memoize_subplan_walker(Node *node, void *context)
 }
 
 /*
+ * probe_quals
+ *		Hand each qual of a path node to memoize_subplan_walker(), with the
+ *		number of times a SubPlan in that qual is expected to run.
+ *
+ * 'rows' is the node's output row count per execution and 'max_input' the
+ * most rows it can examine per execution (0 if unknown). The planner orders
+ * quals by cost, so a qual holding a correlated SubPlan is evaluated last:
+ * it sees the rows that pass it divided by its own selectivity, but never
+ * more than the node can examine.
+ *
+ * 'filtered_rel' is the base rel when 'quals' are its own restrictions. The
+ * cache keys are then often columns of that rel, and estimate_num_groups()
+ * clamps their number of distinct values to rel->rows - the rows that pass
+ * all restrictions, including the one holding the SubPlan. But the SubPlan
+ * runs before that restriction filters anything out, so for the estimate
+ * rel->rows is temporarily raised to the number of rows the SubPlan sees.
+ */
+static void
+probe_quals(PathWalkerCtx *ctx, List *quals, double rows, double max_input,
+			RelOptInfo *filtered_rel)
+{
+	ListCell   *lc;
+
+	foreach(lc, quals)
+	{
+		Node	   *qual = (Node *) lfirst(lc);
+		Node	   *clause = qual;
+		Selectivity sel;
+		double		calls;
+
+		if (IsA(clause, RestrictInfo))
+			clause = (Node *) ((RestrictInfo *) clause)->clause;
+
+		/* Selectivity estimation is not free: do it only for SubPlans */
+		if (!contain_subplans(clause))
+			continue;
+
+		sel = clause_selectivity(ctx->root, qual, 0, JOIN_INNER, NULL);
+		calls = rows / Max(sel, 1.0e-10);
+		if (max_input > 0)
+			calls = Min(calls, max_input);
+		ctx->calls = clamp_row_est(calls * ctx->loops);
+
+		if (filtered_rel != NULL)
+		{
+			double		saved_rows = filtered_rel->rows;
+
+			filtered_rel->rows = Max(saved_rows, clamp_row_est(calls));
+			memoize_subplan_walker(qual, ctx);
+			filtered_rel->rows = saved_rows;
+		}
+		else
+			memoize_subplan_walker(qual, ctx);
+	}
+}
+
+/*
  * subplan_hunter_path_walker
  *		Walk the chosen path tree and hand each node's SubPlan-bearing
  *		expressions to memoize_subplan_walker().
  *
- * For every node it updates ctx->calls (the execution-count estimate for any
- * SubPlan found here) and probes that node's own clause-bearing fields - the
- * pathtarget for any node, plus baserestrictinfo / join quals / agg quals
- * according to the path type - then recurses via path_tree_walker().
+ * For every node it probes that node's own clause-bearing fields - the
+ * pathtarget for any node, plus base / parameterised / join quals and agg
+ * quals according to the path type - setting ctx->calls to the number of
+ * times a SubPlan found there runs. Then it recurses into the children,
+ * maintaining ctx->loops on the way down.
  */
 static bool
 subplan_hunter_path_walker(Node *node, void *context)
 {
 	Path	   *pathnode = (Path *) node;
-
 	PathWalkerCtx *ctx = (PathWalkerCtx *) context;
+	double		saved_loops;
+	bool		result;
 
 	if (node == NULL)
 		return false;
-
-	/* TODO: rethink the whole idea of calls calculations */
-	ctx->calls = pathnode->parent->tuples;
 
 	/*
 	 * Every path carries a pathtarget whose expressions may hold a SubPlan -
@@ -1055,13 +1116,15 @@ subplan_hunter_path_walker(Node *node, void *context)
 	 * or a base rel's reltarget across all of its scan paths), so remember the
 	 * ones we've already handled and skip them on a second visit. We walk the
 	 * tree top-down, so a shared target is processed at the upper node, whose
-	 * row estimate is the right call count for a target-list subplan.
+	 * row estimate is the right call count for a target-list subplan: it is
+	 * evaluated once per row emitted.
 	 */
 	if (pathnode->pathtarget != NULL &&
 		!list_member_ptr(ctx->visited_targets, pathnode->pathtarget))
 	{
 		ctx->visited_targets = lappend(ctx->visited_targets,
 									   pathnode->pathtarget);
+		ctx->calls = clamp_row_est(pathnode->rows * ctx->loops);
 		memoize_subplan_walker((Node *) pathnode->pathtarget->exprs, context);
 	}
 
@@ -1076,6 +1139,11 @@ subplan_hunter_path_walker(Node *node, void *context)
 		 * the IndexOptInfo->indrestrictinfo list is shared by every candidate
 		 * IndexPath on that index, so mutating it would be a cross-path side
 		 * effect.
+		 *
+		 * A parameterised scan also enforces the join clauses moved into it
+		 * (ppi_clauses): create_scan_plan adds them to its quals. A SubPlan
+		 * comparing a column of this rel with a subquery correlated to the
+		 * outer side lands there, and not in any join's joinrestrictinfo.
 		 */
 		case T_Path:
 		case T_BitmapHeapPath:
@@ -1085,8 +1153,12 @@ subplan_hunter_path_walker(Node *node, void *context)
 		case T_ForeignPath:
 		case T_CustomPath:
 		case T_SubqueryScanPath:
-			memoize_subplan_walker((Node *) pathnode->parent->baserestrictinfo,
-								   context);
+			probe_quals(ctx, pathnode->parent->baserestrictinfo,
+						pathnode->rows, pathnode->parent->tuples,
+						pathnode->param_info == NULL ? pathnode->parent : NULL);
+			if (pathnode->param_info != NULL)
+				probe_quals(ctx, pathnode->param_info->ppi_clauses,
+							pathnode->rows, pathnode->parent->tuples, NULL);
 			break;
 		case T_NestPath:
 		case T_HashPath:
@@ -1094,15 +1166,17 @@ subplan_hunter_path_walker(Node *node, void *context)
 			{
 				JoinPath   *path = (JoinPath *) node;
 
-				memoize_subplan_walker((Node *) path->joinrestrictinfo,
-									   context);
+				probe_quals(ctx, path->joinrestrictinfo, pathnode->rows,
+							path->outerjoinpath->rows *
+							path->innerjoinpath->rows, NULL);
 				break;
 			}
 		case T_GroupPath:
 			{
 				GroupPath  *path = (GroupPath *) node;
 
-				memoize_subplan_walker((Node *) path->qual, context);
+				probe_quals(ctx, path->qual, pathnode->rows,
+							path->subpath->rows, NULL);
 
 				/* XXX: Do we need to pass throughout the grouping clauses? */
 
@@ -1112,11 +1186,53 @@ subplan_hunter_path_walker(Node *node, void *context)
 			{
 				AggPath    *path = (AggPath *) node;
 
-				memoize_subplan_walker((Node *) path->qual, context);
+				probe_quals(ctx, path->qual, pathnode->rows,
+							path->subpath->rows, NULL);
 
 				/* XXX: Do we need to pass throughout the grouping clauses? */
 
 				break;
+			}
+		default:
+			break;
+	}
+
+	/*
+	 * Children that run more than once per execution of this node. The inner
+	 * side of a Nested Loop is rescanned for every outer row, unless it is
+	 * materialised. A partial path below Gather has per-worker row estimates,
+	 * so scale them back by the parallel divisor.
+	 */
+	saved_loops = ctx->loops;
+	switch (nodeTag(pathnode))
+	{
+		case T_NestPath:
+			{
+				JoinPath   *path = (JoinPath *) node;
+
+				result = subplan_hunter_path_walker((Node *) path->outerjoinpath,
+													context);
+				if (!result)
+				{
+					if (!IsA(path->innerjoinpath, MaterialPath))
+						ctx->loops *= path->outerjoinpath->rows;
+					result = subplan_hunter_path_walker((Node *) path->innerjoinpath,
+														context);
+				}
+				ctx->loops = saved_loops;
+				return result;
+			}
+		case T_GatherPath:
+		case T_GatherMergePath:
+			{
+				Path	   *subpath = IsA(pathnode, GatherPath) ?
+					((GatherPath *) node)->subpath :
+					((GatherMergePath *) node)->subpath;
+
+				ctx->loops *= pathnode->rows / Max(subpath->rows, 1.0);
+				result = subplan_hunter_path_walker((Node *) subpath, context);
+				ctx->loops = saved_loops;
+				return result;
 			}
 		default:
 			break;
@@ -1152,6 +1268,8 @@ upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
 	set_cheapest(output_rel);
 
 	ctx.root = root;
+	ctx.calls = 1.0;
+	ctx.loops = 1.0;
 	ctx.visited_targets = NIL;
 	subplan_hunter_path_walker((Node *) output_rel->cheapest_total_path,
 							   (void *) &ctx);

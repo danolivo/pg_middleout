@@ -3,7 +3,7 @@
 MODULE_big = pg_middleout
 OBJS = pg_middleout.o
 
-REGRESS = memoize_subplan memoize_costing
+REGRESS = memoize_subplan memoize_costing memoize_calls
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config

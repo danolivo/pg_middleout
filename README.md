@@ -55,9 +55,13 @@ relation has been planned (`UPPERREL_FINAL`):
    subplans list — for the `Memoize`-capped plan. The `SubPlan` node itself is
    left untouched.
 
-The decision is made at plan time from the planner's row estimates (the number
-of executions is approximated by the driving relation's row count), not at run
-time.
+The decision is made at plan time from the planner's row estimates, not at run
+time. The number of executions depends on where the `SubPlan` sits: once per
+emitted row in a target list; once per examined row in a qual (the rows that
+pass the qual divided by its selectivity), including the join clauses a
+parameterised scan enforces; and all of that once more for every rescan of the
+inner side of a Nested Loop. Below a Gather, per-worker estimates are scaled
+back by the parallel divisor.
 
 ## Building and enabling
 
