@@ -49,7 +49,7 @@
 #include "utils/syscache.h"
 #include "math.h"
 
-#define	EXTENSION_NAME	"pg_middleout"
+#include "pg_middleout.h"
 
 /*
  * MemoizePath.calls was renamed to est_calls in PostgreSQL 19 (it is shown by
@@ -94,6 +94,8 @@ static void upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
  *					and of the parallel divisor of a Gather above it.
  * visited_targets	PathTargets already probed, so a target shared by several
  *					paths is not processed twice.
+ * memoize			whether Memoize may be inserted; the walk also runs when
+ *					only KeyedLookup is enabled.
  */
 typedef struct PathWalkerCtx
 {
@@ -101,6 +103,7 @@ typedef struct PathWalkerCtx
 	double		calls;
 	double		loops;
 	List	   *visited_targets;
+	bool		memoize;
 }			PathWalkerCtx;
 
 static bool subplan_hunter_path_walker(Node *node, void *context);
@@ -876,6 +879,18 @@ memoize_subplan_walker(Node *node, void *context)
 		PlannerInfo *proot;
 		RelOptInfo *final_rel;
 
+		/* Already replaced by a KeyedLookup on an earlier visit */
+		if (is_keyed_lookup_plan(list_nth(root->glob->subplans,
+										  splan->plan_id - 1)))
+			return false;
+
+		/* KeyedLookup, when forced, takes precedence over Memoize */
+		if (keyed_lookup_subplan(root, splan))
+			return false;
+
+		if (!ctx->memoize)
+			return false;
+
 		subroot = list_nth(root->glob->subroots, splan->plan_id - 1);
 		final_rel = fetch_upper_rel(subroot, UPPERREL_FINAL, NULL);
 		subpath = final_rel->cheapest_total_path;
@@ -1251,17 +1266,19 @@ upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
 				 RelOptInfo *input_rel, RelOptInfo *output_rel, void *extra)
 {
 	PathWalkerCtx ctx;
+	bool		memoize = enable_memoize && enable_memoize_subplan;
 
 	if (upper_paths_hook_next)
 		(*upper_paths_hook_next) (root, stage,
 								  input_rel, output_rel, extra);
 
 	/*
-	 * No need to do anything if memoisation is disabled in the core or in the
-	 * extension, or we just don't have any SubLinks there.
+	 * No need to do anything if neither memoisation (disabled in the core or
+	 * in the extension) nor KeyedLookup is enabled, or we just don't have any
+	 * SubLinks there.
 	 */
-	if (!enable_memoize || !enable_memoize_subplan || stage != UPPERREL_FINAL ||
-		!root->parse->hasSubLinks)
+	if (stage != UPPERREL_FINAL || !root->parse->hasSubLinks ||
+		(!memoize && !keyed_lookup_enabled()))
 		return;
 
 	/* Now, do our job */
@@ -1271,6 +1288,7 @@ upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
 	ctx.calls = 1.0;
 	ctx.loops = 1.0;
 	ctx.visited_targets = NIL;
+	ctx.memoize = memoize;
 	subplan_hunter_path_walker((Node *) output_rel->cheapest_total_path,
 							   (void *) &ctx);
 }
@@ -1310,6 +1328,8 @@ _PG_init(void)
 							 NULL,
 							 NULL,
 							 NULL);
+
+	keyed_lookup_init();
 
 	MarkGUCPrefixReserved(EXTENSION_NAME);
 

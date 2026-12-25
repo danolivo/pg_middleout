@@ -1,14 +1,20 @@
 # Torture-test pg_middleout against a fresh PostgreSQL master.
 #
 # It builds today's PostgreSQL master, installs pg_middleout, preloads it and
-# forces Memoize on for every eligible correlated subplan, then runs the whole
-# installcheck-world suite. Forcing Memoize everywhere intentionally changes a
-# lot of EXPLAIN output, so the suite is *expected* to report many diffs - that
-# is not a failure. The job fails only if the extension introduces a real
-# server error or crash, detected as ERROR/FATAL/PANIC or a lost-connection
-# marker in any *.diffs file.
+# forces one of its transformations on for every eligible correlated subplan,
+# then runs the whole installcheck-world suite. Two modes run as a matrix:
+#
+#   memoize       - insert Memoize into every eligible SubPlan;
+#   keyed_lookup  - replace every eligible SubPlan with a KeyedLookup
+#                   (Memoize is switched off to keep the modes apart).
+#
+# Forcing a transformation everywhere intentionally changes a lot of EXPLAIN
+# output, so the suite is *expected* to report many diffs - that is not a
+# failure. The job fails only if the extension introduces a real server error
+# or crash, detected as ERROR/FATAL/PANIC or a lost-connection marker in any
+# *.diffs file.
 
-name: installcheck-world (force memoize)
+name: installcheck-world (forced transformations)
 
 on:
   pull_request:
@@ -25,8 +31,13 @@ concurrency:
 
 jobs:
   torture:
+    name: torture (${{ matrix.mode }})
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [ memoize, keyed_lookup ]
     env:
       PG_PREFIX: ${{ github.workspace }}/pgsql
       PGDATA: ${{ github.workspace }}/pgsql/data
@@ -112,19 +123,29 @@ jobs:
           fsync = off
           shared_preload_libraries = 'pg_middleout'
           enable_memoize = on
+          EOF
+          if [ "${{ matrix.mode }}" = "keyed_lookup" ]; then
+            cat >> "$PGDATA/postgresql.conf" <<'EOF'
+          pg_middleout.memoize_subplan = off
+          pg_middleout.force_keyed_lookup = on
+          EOF
+          else
+            cat >> "$PGDATA/postgresql.conf" <<'EOF'
           pg_middleout.memoize_subplan = on
           pg_middleout.force_memoize_subplan = on
           EOF
+          fi
           "$PG_PREFIX/bin/pg_ctl" -D "$PGDATA" -l "$PGDATA/server.log" -w start
 
-      - name: Sanity-check that the extension is loaded and forcing Memoize
+      - name: Sanity-check that the extension is loaded and forcing the mode
         run: |
           "$PG_PREFIX/bin/psql" -c "SHOW shared_preload_libraries;"
           "$PG_PREFIX/bin/psql" -c "SHOW pg_middleout.force_memoize_subplan;"
+          "$PG_PREFIX/bin/psql" -c "SHOW pg_middleout.force_keyed_lookup;"
 
       - name: Run installcheck-world
         working-directory: postgres
-        # Diffs are expected (forced Memoize rewrites plans), so do not let a
+        # Diffs are expected (forced transformations rewrite plans), so do not let a
         # non-zero exit fail the job here - the diff scan below is the verdict.
         run: make installcheck-world || true
 
@@ -140,7 +161,7 @@ jobs:
                --include='*.diffs' . ; then
             echo
             echo "FAILURE: error/crash markers present in regression diffs (shown above)."
-            echo "Forced Memoize introduced a server-visible failure - investigate."
+            echo "Forced ${{ matrix.mode }} introduced a server-visible failure - investigate."
             exit 1
           fi
           echo "PASS: no ERROR/FATAL/PANIC/crash markers in any *.diffs."
@@ -149,7 +170,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: installcheck-world-artifacts
+          name: installcheck-world-artifacts-${{ matrix.mode }}
           path: |
             postgres/**/*.diffs
             postgres/**/regression.out
