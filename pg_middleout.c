@@ -99,6 +99,8 @@ static void upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
  * agg_input_calls	how many times the arguments of an aggregate of the path
  *					node being probed are evaluated: its input rows. 0 if the
  *					node doesn't aggregate.
+ * parallel			whether the path node being visited is below a Gather, so
+ *					runs in several processes.
  */
 typedef struct PathWalkerCtx
 {
@@ -108,6 +110,7 @@ typedef struct PathWalkerCtx
 	List	   *visited_targets;
 	bool		memoize;
 	double		agg_input_calls;
+	bool		parallel;
 }			PathWalkerCtx;
 
 static bool subplan_hunter_path_walker(Node *node, void *context);
@@ -887,11 +890,28 @@ subplan_costs(SubPlan *splan, Plan *plan, Cost run_startup, Cost run_total,
 }
 
 /*
- * Try to insert Memoize on top of the SubPlan's plan. Returns true if it was
- * inserted.
+ * A Memoize on top of a SubPlan's plan, costed but not built yet.
+ *
+ * cost		what the SubPlan would cost over all its calls with it, in the
+ *			units memoize_subplan() has always compared with the plain
+ *			SubPlan.
+ */
+typedef struct MemoizeCandidate
+{
+	MemoizePath *mpath;
+	PlannerInfo *subroot;
+	RelOptInfo *final_rel;
+	Path	   *subpath;
+	Cost		cost;
+}			MemoizeCandidate;
+
+/*
+ * Check whether a Memoize may go on top of the SubPlan's plan, and if so build
+ * its path and cost it. Returns false if it may not.
  */
 static bool
-memoize_subplan(PathWalkerCtx *ctx, SubPlan *splan)
+memoize_subplan_prepare(PathWalkerCtx *ctx, SubPlan *splan,
+						MemoizeCandidate *mc)
 {
 	MemoizePath *mpath;
 	PlannerInfo *root = ctx->root;
@@ -900,12 +920,9 @@ memoize_subplan(PathWalkerCtx *ctx, SubPlan *splan)
 	List	   *param_exprs = NIL;
 	List	   *hash_operators = NIL;
 	bool		binary_mode = false;
-	Plan	   *plan;
-	ListCell   *lc,
-			   *lc1,
+	ListCell   *lc1,
 			   *lc2;
 	List	   *params = NIL;
-	List	   *saved_minmax_aggs = NIL;
 	PlannerInfo *proot;
 	RelOptInfo *final_rel;
 	Cost		rescan_startup_cost;
@@ -1007,27 +1024,34 @@ memoize_subplan(PathWalkerCtx *ctx, SubPlan *splan)
 	cost_memoize_rescan(subroot->parent_root, mpath, splan->args,
 						&rescan_startup_cost, &rescan_total_cost);
 
-	if (!force_memoize_subplan)
-	{
-		Cost		curcost;
+	mc->mpath = mpath;
+	mc->subroot = subroot;
+	mc->final_rel = final_rel;
+	mc->subpath = subpath;
+	mc->cost = rescan_startup_cost + ctx->calls * rescan_total_cost;
 
-		/* Now, we have to do something close to fix_alternative_subplan */
-		curcost = splan->startup_cost + ctx->calls * splan->per_call_cost;
+	elog(DEBUG5, "SubPlan Memoization costing: calls = %.0lf, current cost: %.4lf, memoized cost: %.4lf",
+		 MEMOIZE_EST_CALLS(mpath),
+		 splan->startup_cost + ctx->calls * splan->per_call_cost, mc->cost);
 
-		elog(DEBUG5, "SubPlan Memoization costing: calls = %.0lf, current cost: %.4lf, memoized cost: %.4lf",
-			 MEMOIZE_EST_CALLS(mpath), curcost, rescan_startup_cost + ctx->calls * rescan_total_cost);
+	return true;
+}
 
-		if (curcost <= rescan_startup_cost + ctx->calls * rescan_total_cost)
-			/* No gain: refuse memoising, go forth */
-			return false;
-	}
+/* Turn a Memoize candidate into a plan and make it the SubPlan's plan */
+static void
+memoize_subplan_install(PathWalkerCtx *ctx, SubPlan *splan,
+						MemoizeCandidate *mc)
+{
+	PlannerInfo *subroot = mc->subroot;
+	List	   *saved_minmax_aggs;
+	Plan	   *plan;
+	ListCell   *lc;
 
-	/* Memoize wins: only now turn it into a plan */
 	saved_minmax_aggs = subroot->minmax_aggs;
 	subroot->minmax_aggs = NIL;
 	subroot->grouping_map = NULL;
 
-	plan = create_plan(subroot, (Path *) mpath);
+	plan = create_plan(subroot, (Path *) mc->mpath);
 
 	/* TODO: cover by assertion checking */
 	if (list_difference_ptr(saved_minmax_aggs, subroot->minmax_aggs) != NIL)
@@ -1038,23 +1062,101 @@ memoize_subplan(PathWalkerCtx *ctx, SubPlan *splan)
 	 * subplan-related lists. Free previous data to nuke any possibly lost
 	 * references.
 	 */
-	lc = list_nth_cell(root->glob->subplans, splan->plan_id - 1);
+	lc = list_nth_cell(ctx->root->glob->subplans, splan->plan_id - 1);
 	pfree(lc->ptr_value);
 	lc->ptr_value = plan;
 
-	final_rel->cheapest_total_path = subpath;
+	mc->final_rel->cheapest_total_path = mc->subpath;
 #if PG_VERSION_NUM >= 170000
-	lc = list_nth_cell(root->glob->subpaths, splan->plan_id - 1);
-	lc->ptr_value = mpath;
+	lc = list_nth_cell(ctx->root->glob->subpaths, splan->plan_id - 1);
+	lc->ptr_value = mc->mpath;
 #endif
+}
 
+/*
+ * Does Memoize beat the plain SubPlan? Always, if forced. The plain cost is
+ * the one setrefs.c gives an AlternativeSubPlan member.
+ */
+static bool
+memoize_wins(PathWalkerCtx *ctx, SubPlan *splan, MemoizeCandidate *mc)
+{
+	return force_memoize_subplan ||
+		mc->cost < splan->startup_cost + ctx->calls * splan->per_call_cost;
+}
+
+/*
+ * Try to insert Memoize on top of the SubPlan's plan. Returns true if it was
+ * inserted.
+ */
+static bool
+memoize_subplan(PathWalkerCtx *ctx, SubPlan *splan)
+{
+	MemoizeCandidate mc;
+
+	if (!memoize_subplan_prepare(ctx, splan, &mc) ||
+		!memoize_wins(ctx, splan, &mc))
+		return false;
+
+	memoize_subplan_install(ctx, splan, &mc);
 	return true;
 }
 
 /*
- * Detect a SubPlan node and try to memoize it. If Memoize is not inserted -
- * disabled, refused by costing or not applicable - try KeyedLookup, which
- * applies only when pg_middleout.force_keyed_lookup is on.
+ * Choose the strategy for a SubPlan whose plan wasn't replaced yet.
+ *
+ * With pg_middleout.force_keyed_lookup the order is fixed: Memoize, costed or
+ * forced, goes first, and KeyedLookup takes what it left, without costing.
+ *
+ * Otherwise every applicable strategy is costed over the SubPlan's estimated
+ * calls: the plain SubPlan, Memoize as memoize_subplan() costs it, and
+ * KeyedLookup, which has to beat the cheaper of the two by
+ * pg_middleout.keyed_lookup_margin times. A forced Memoize is not compared
+ * with anything. Below a Gather, KeyedLookup is not considered: every
+ * participant would build a table of its own, and the costing doesn't know.
+ * (Core doesn't put a correlated SubPlan there as of PostgreSQL 19 - its plan
+ * uses the parent's Params, which makes it parallel-restricted - but nothing
+ * here relies on that.)
+ */
+static void
+choose_subplan_strategy(PathWalkerCtx *ctx, SubPlan *splan)
+{
+	MemoizeCandidate mc;
+	bool		memoize_applicable;
+	Cost		rival_cost;
+
+	if (keyed_lookup_forced())
+	{
+		if (ctx->memoize && memoize_subplan(ctx, splan))
+			return;
+		(void) keyed_lookup_subplan(ctx->root, splan, ctx->calls, -1.0);
+		return;
+	}
+
+	memoize_applicable = ctx->memoize &&
+		memoize_subplan_prepare(ctx, splan, &mc);
+
+	if (!keyed_lookup_enabled() || ctx->parallel ||
+		(memoize_applicable && force_memoize_subplan))
+	{
+		if (memoize_applicable && memoize_wins(ctx, splan, &mc))
+			memoize_subplan_install(ctx, splan, &mc);
+		return;
+	}
+
+	rival_cost = splan->startup_cost + ctx->calls * splan->per_call_cost;
+	if (memoize_applicable)
+		rival_cost = Min(rival_cost, mc.cost);
+
+	if (keyed_lookup_subplan(ctx->root, splan, ctx->calls, rival_cost))
+		return;
+
+	if (memoize_applicable && memoize_wins(ctx, splan, &mc))
+		memoize_subplan_install(ctx, splan, &mc);
+}
+
+/*
+ * Detect a SubPlan node and choose a strategy for it: the plain SubPlan,
+ * Memoize or KeyedLookup.
  *
  * NOTE: We intentionally don't walk recursively into the SubPlan's plan tree
  * because we have simplified the feature by referencing only the immediate
@@ -1079,23 +1181,12 @@ memoize_subplan_walker(Node *node, void *context)
 		PathWalkerCtx *ctx = (PathWalkerCtx *) context;
 		Plan	   *plan = list_nth(ctx->root->glob->subplans,
 									splan->plan_id - 1);
-		Cost		startup_cost;
-		Cost		per_call_cost;
 
-		/* Already served by a KeyedLookup since an earlier visit */
-		if (keyed_lookup_done(splan))
+		/* Already served by Memoize or KeyedLookup since an earlier visit */
+		if (IsA(plan, Memoize) || keyed_lookup_done(splan))
 			return false;
 
-		/*
-		 * Memoize, costed or forced, goes first. KeyedLookup takes the
-		 * SubPlans it left: those it refused, or all of them when Memoize is
-		 * disabled.
-		 */
-		if (IsA(plan, Memoize) || (ctx->memoize && memoize_subplan(ctx, splan)))
-			return false;
-
-		(void) keyed_lookup_subplan(ctx->root, splan, &startup_cost,
-									&per_call_cost);
+		choose_subplan_strategy(ctx, splan);
 
 		/* Let's check next subplan */
 		return false;
@@ -1219,6 +1310,7 @@ subplan_hunter_path_walker(Node *node, void *context)
 	Path	   *pathnode = (Path *) node;
 	PathWalkerCtx *ctx = (PathWalkerCtx *) context;
 	double		saved_loops;
+	bool		saved_parallel;
 	bool		result;
 
 	if (node == NULL)
@@ -1367,9 +1459,12 @@ subplan_hunter_path_walker(Node *node, void *context)
 					((GatherPath *) node)->subpath :
 					((GatherMergePath *) node)->subpath;
 
+				saved_parallel = ctx->parallel;
 				ctx->loops *= pathnode->rows / Max(subpath->rows, 1.0);
+				ctx->parallel = true;
 				result = subplan_hunter_path_walker((Node *) subpath, context);
 				ctx->loops = saved_loops;
+				ctx->parallel = saved_parallel;
 				return result;
 			}
 		default:
@@ -1413,6 +1508,7 @@ upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
 	ctx.visited_targets = NIL;
 	ctx.memoize = memoize;
 	ctx.agg_input_calls = 0.0;
+	ctx.parallel = false;
 	subplan_hunter_path_walker((Node *) output_rel->cheapest_total_path,
 							   (void *) &ctx);
 }
