@@ -3,7 +3,7 @@
 MODULE_big = pg_middleout
 OBJS = pg_middleout.o keyed_lookup.o
 
-REGRESS = memoize_subplan memoize_costing memoize_calls keyed_lookup
+REGRESS = memoize_subplan memoize_costing memoize_calls keyed_lookup keyed_lookup_costing
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config
