@@ -199,7 +199,8 @@ typedef struct KeyedLookupState
 	PlanState  *source;
 	PlanState  *fallback;		/* rows of s for one key, per call */
 	Size		mem_limit;
-	Size		mem_used;		/* what the stored rows take */
+	Size		mem_used;		/* what the table takes */
+	long		entries_charged;	/* most hash entries ever allocated */
 
 	/*
 	 * Keys whose hash has a nonzero bit under evict_mask were evicted to
@@ -1697,7 +1698,7 @@ kl_evict_half(KeyedLookupState *kls)
 			}
 			pfree(row);
 		}
-		kls->mem_used -= kl_list_space(bucket->rows) + sizeof(KLBucket);
+		kls->mem_used -= kl_list_space(bucket->rows);
 		list_free(bucket->rows);
 		hash_search(kls->table, &bucket->hash, HASH_REMOVE, NULL);
 	}
@@ -1778,8 +1779,22 @@ kl_build(KeyedLookupState *kls)
 		bucket = (KLBucket *) hash_search(kls->table, &hash, HASH_ENTER, &found);
 		if (!found)
 		{
+			long		nentries = hash_get_num_entries(kls->table);
+
 			bucket->rows = NIL;
-			kls->mem_used += sizeof(KLBucket);
+
+			/*
+			 * dynahash keeps removed entries on its freelist and reuses them,
+			 * so the memory entries take grows with the most entries ever
+			 * live, not with the current count, and eviction doesn't release
+			 * it.
+			 */
+			if (nentries > kls->entries_charged)
+			{
+				kls->mem_used += (nentries - kls->entries_charged) *
+					(MAXALIGN(sizeof(HASHELEMENT)) + MAXALIGN(sizeof(KLBucket)));
+				kls->entries_charged = nentries;
+			}
 		}
 
 		/* The list may grow: count what it takes after the append */
