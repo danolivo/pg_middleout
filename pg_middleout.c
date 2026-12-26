@@ -100,7 +100,8 @@ static void upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
  *					node being probed are evaluated: its input rows. 0 if the
  *					node doesn't aggregate.
  * agg_output_calls	how many times the direct arguments of an ordered-set
- *					aggregate of that node are evaluated: its groups.
+ *					aggregate of that node are evaluated: its groups, before
+ *					HAVING.
  * parallel			whether the path node being visited is below a Gather, so
  *					runs in several processes.
  */
@@ -1335,14 +1336,26 @@ subplan_hunter_path_walker(Node *node, void *context)
 	 * arguments of an ordered-set aggregate run once per group.
 	 */
 	ctx->agg_input_calls = 0.0;
-	ctx->agg_output_calls = clamp_row_est(pathnode->rows * ctx->loops);
+	ctx->agg_output_calls = 0.0;
 	if (IsA(pathnode, AggPath))
-		ctx->agg_input_calls =
-			clamp_row_est(((AggPath *) pathnode)->subpath->rows * ctx->loops);
+	{
+		AggPath    *apath = (AggPath *) pathnode;
+
+		ctx->agg_input_calls = clamp_row_est(apath->subpath->rows * ctx->loops);
+		/* Groups are finalized before HAVING filters them */
+		ctx->agg_output_calls = clamp_row_est(apath->numGroups * ctx->loops);
+	}
 	else if (IsA(pathnode, GroupingSetsPath))
-		ctx->agg_input_calls =
-			clamp_row_est(((GroupingSetsPath *) pathnode)->subpath->rows *
-						  ctx->loops);
+	{
+		GroupingSetsPath *gpath = (GroupingSetsPath *) pathnode;
+		double		groups = 0.0;
+		ListCell   *lc;
+
+		foreach(lc, gpath->rollups)
+			groups += ((RollupData *) lfirst(lc))->numGroups;
+		ctx->agg_input_calls = clamp_row_est(gpath->subpath->rows * ctx->loops);
+		ctx->agg_output_calls = clamp_row_est(groups * ctx->loops);
+	}
 
 	/*
 	 * Every path carries a pathtarget whose expressions may hold a SubPlan -

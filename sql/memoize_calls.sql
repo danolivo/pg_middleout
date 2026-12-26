@@ -68,6 +68,20 @@ SELECT l.pid % 10 AS g,
          WITHIN GROUP (ORDER BY l.qty)
 FROM lines l GROUP BY l.pid % 10;
 
+-- Direct arguments are evaluated when a group is finalized, before HAVING
+-- filters it: 1000 groups, 500 keys, Memoize, although HAVING leaves a third.
+ALTER TABLE lines ADD COLUMN half int;
+UPDATE lines SET half = pid / 2;
+CREATE STATISTICS lines_pid_half (ndistinct) ON pid, half FROM lines;
+VACUUM ANALYZE lines;
+EXPLAIN (COSTS OFF)
+SELECT l.pid,
+       percentile_disc((SELECT p.kind / 10.0 FROM parts p WHERE p.id = l.half))
+         WITHIN GROUP (ORDER BY l.qty)
+FROM lines l GROUP BY l.pid, l.half HAVING count(*) > 30;
+ALTER TABLE lines DROP COLUMN half;
+VACUUM ANALYZE lines;
+
 -- Memoization must not change the result
 SELECT sum(l.qty) FROM parts p JOIN lines l ON l.pid = p.id
 WHERE p.kind = 1
