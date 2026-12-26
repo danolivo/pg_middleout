@@ -1,6 +1,7 @@
 --
--- KeyedLookup: a correlated SubPlan is decorrelated, executed once and hashed
--- by its correlation keys.
+-- KeyedLookup: the scan/join part of a correlated subquery is executed once
+-- and hashed by its correlation keys; the rest of the subquery runs per call
+-- over the rows of the requested key.
 --
 -- Each explained case is followed by the executed one, as in the other tests.
 --
@@ -30,7 +31,7 @@ FROM kl_posts p ORDER BY p.id;
 SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id) AS n
 FROM kl_posts p ORDER BY p.id;
 
--- The original plan runs once, for the first miss
+-- The source runs once
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
 SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id) AS n
 FROM kl_posts p;
@@ -115,47 +116,98 @@ FROM kl_posts p ORDER BY p.id;
 SELECT p.tag, (SELECT count(*) FROM kl_comments c WHERE c.tag = p.tag) AS n
 FROM kl_posts p GROUP BY p.tag ORDER BY p.tag;
 
--- A sublink inside the decorrelated query gets a later plan_id
+-- The upper part runs per call, so what it computes for other keys doesn't
+-- matter: a NULL object key and a float overflow live in groups nobody asks
+-- for.
+INSERT INTO kl_comments VALUES (200, 50, 50, NULL), (201, 51, 51, 'x');
+SELECT p.id, (SELECT json_object_agg(c.tag, c.id) FROM kl_comments c
+              WHERE c.postid = p.id) AS j
+FROM kl_posts p WHERE p.id < 3 ORDER BY p.id;
+CREATE TABLE kl_floats (k int, v float8);
+INSERT INTO kl_floats VALUES (1, 1.0), (2, 1e308), (2, 1e308);
 EXPLAIN (COSTS OFF)
-SELECT p.id, (SELECT count(*) FROM kl_comments c
-              WHERE c.postid = p.id
-                AND c.id IN (SELECT id FROM kl_posts WHERE score = 1)) AS n
+SELECT k, (SELECT sum(f.v) FROM kl_floats f WHERE f.k = o.k) AS s
+FROM (VALUES (1), (3)) o(k);
+SELECT k, (SELECT sum(f.v) FROM kl_floats f WHERE f.k = o.k) AS s
+FROM (VALUES (1), (3)) o(k);
+DROP TABLE kl_floats;
+DELETE FROM kl_comments WHERE id IN (200, 201);
+
+-- The parent's FROM item is a CTE the planner pulls up: the outer operand
+-- becomes an expression over the parent's columns
+EXPLAIN (COSTS OFF)
+WITH rp AS (SELECT id + 1 AS next, owner FROM kl_posts)
+SELECT rp.next, (SELECT count(*) FROM kl_comments c WHERE c.postid = rp.next)
+FROM rp ORDER BY 1;
+WITH rp AS (SELECT id + 1 AS next, owner FROM kl_posts)
+SELECT rp.next, (SELECT count(*) FROM kl_comments c WHERE c.postid = rp.next)
+FROM rp ORDER BY 1;
+
+-- The upper part may reference the parent
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT count(*) FILTER (WHERE c.id > p.score * 5)
+              FROM kl_comments c WHERE c.postid = p.id) AS n
 FROM kl_posts p ORDER BY p.id;
-SELECT p.id, (SELECT count(*) FROM kl_comments c
-              WHERE c.postid = p.id
-                AND c.id IN (SELECT id FROM kl_posts WHERE score = 1)) AS n
+SELECT p.id, (SELECT count(*) FILTER (WHERE c.id > p.score * 5)
+              FROM kl_comments c WHERE c.postid = p.id) AS n
+FROM kl_posts p ORDER BY p.id;
+
+-- LIMIT, DISTINCT, window functions and SRFs work per key
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT c.id FROM kl_comments c WHERE c.postid = p.id
+              ORDER BY c.id LIMIT 1 OFFSET 1) AS second
+FROM kl_posts p ORDER BY p.id;
+SELECT p.id, (SELECT c.id FROM kl_comments c WHERE c.postid = p.id
+              ORDER BY c.id LIMIT 1 OFFSET 1) AS second
+FROM kl_posts p ORDER BY p.id;
+SELECT p.id, ARRAY(SELECT DISTINCT c.tag FROM kl_comments c
+                   WHERE c.postid = p.owner ORDER BY 1) AS tags
+FROM kl_posts p WHERE p.id < 5 ORDER BY p.id;
+SELECT p.id, ARRAY(SELECT row_number() OVER (ORDER BY c.id DESC)
+                   FROM kl_comments c WHERE c.postid = p.id
+                   ORDER BY c.id) AS rn
+FROM kl_posts p WHERE p.id < 3 ORDER BY p.id;
+SELECT p.id, ARRAY(SELECT generate_series(1, c.id % 3) FROM kl_comments c
+                   WHERE c.postid = p.id ORDER BY 1) AS srf
+FROM kl_posts p WHERE p.id < 3 ORDER BY p.id;
+
+-- A plain aggregate with HAVING: no row for a key whose group is rejected
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id
+              HAVING count(*) < 5) AS n
+FROM kl_posts p ORDER BY p.id;
+SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id
+              HAVING count(*) < 5) AS n
+FROM kl_posts p ORDER BY p.id;
+
+-- The target list is computed for the rows of the requested key only
+SELECT p.id, (SELECT c.id + 1 FROM kl_comments c WHERE c.id = p.id) AS next
 FROM kl_posts p ORDER BY p.id;
 
 --
 -- Not applied
 --
 
+-- A sublink inside the subquery would become a subplan with a later plan_id
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT count(*) FROM kl_comments c
+              WHERE c.postid = p.id
+                AND c.id IN (SELECT id FROM kl_posts WHERE score = 1)) AS n
+FROM kl_posts p ORDER BY p.id;
+SELECT p.id, (SELECT count(*) FROM kl_comments c
+              WHERE c.postid = p.id
+                AND c.id IN (SELECT id FROM kl_posts WHERE score = 1)) AS n
+FROM kl_posts p ORDER BY p.id;
+
 -- Correlation by inequality
 EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid < p.id)
-FROM kl_posts p;
-
--- LIMIT works across keys
-EXPLAIN (COSTS OFF)
-SELECT p.id, (SELECT c.id FROM kl_comments c WHERE c.postid = p.id
-              ORDER BY c.id LIMIT 1)
 FROM kl_posts p;
 
 -- Volatile functions
 EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT count(*) FROM kl_comments c
               WHERE c.postid = p.id AND random() >= 0)
-FROM kl_posts p;
-
--- The target list could fail for rows of other keys (int4pl can overflow)
-EXPLAIN (COSTS OFF)
-SELECT p.id, (SELECT c.id + 1 FROM kl_comments c WHERE c.id = p.id)
-FROM kl_posts p;
-
--- HAVING over a plain aggregate: a rejected group is not a missing key
-EXPLAIN (COSTS OFF)
-SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id
-              HAVING count(*) < 5)
 FROM kl_posts p;
 
 -- References to the grandparent query

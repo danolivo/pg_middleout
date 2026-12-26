@@ -1,28 +1,43 @@
 /*--------------------------------------------------------------------------------
  * keyed_lookup.c
- *		Replace a correlated SubPlan with a one-pass, hash-keyed lookup.
+ *		Serve a correlated SubPlan from a hash table built in one pass.
  *
- * A correlated SubPlan re-executes its plan for every outer row. When the
- * correlation is a set of equalities "inner_expr = outer_var" in the top
- * WHERE of the subquery, the same answers can be computed once: drop those
- * conjuncts, add the inner expressions to the output (and to GROUP BY, if the
- * subquery aggregates), run the resulting uncorrelated query once and put its
- * rows into a hash table keyed by the inner expressions. Each call of the
- * SubPlan then only looks up the rows for the current parameter values.
+ * A correlated SubPlan re-executes its plan for every outer row, and when the
+ * correlation is an equality on a column without an index, every execution
+ * scans the inner relation again. If the correlation is a set of equalities
+ * "inner_expr = outer_column" in the top WHERE of the subquery, the scan/join
+ * part of the subquery can be computed once for all keys and hashed by the
+ * inner expressions. Everything above it - aggregation, HAVING, DISTINCT,
+ * window functions, ORDER BY, LIMIT and the target list - still runs on every
+ * call, over the rows of the requested key only, exactly as in the correlated
+ * plan.
  *
- * In plan terms the SubPlan keeps pointing to the same plan_id, but the plan
- * there becomes
+ * To get there, the subquery
+ *
+ *		SELECT <upper part> FROM <from> WHERE <rest> AND inner = outer
+ *
+ * is rewritten as
+ *
+ *		SELECT <upper part, over s>
+ *		FROM (SELECT <columns the upper part needs>, inner AS kl_key1
+ *			  FROM <from> WHERE <rest> OFFSET 0) s
+ *		WHERE s.kl_key1 = $outer
+ *
+ * and planned again as the new plan of the same SubPlan. OFFSET 0 keeps the
+ * planner from pulling s up or pushing the correlation clause down into it,
+ * so the plan has a Subquery Scan on s filtered by the parameter. That scan is
+ * then replaced with
  *
  *		Custom Scan (KeyedLookup)
- *		  ->  <plan of the decorrelated query>		executed once
- *		  ->  <original correlated plan>			only for a plain aggregate
+ *		  ->  <plan of s>		executed once, rows hashed by kl_key1
  *
- * The second child is the original plan. A plain aggregate (no GROUP BY)
- * returns a row even for a key that has no rows: the aggregate over an empty
- * input, such as count(*) = 0. The grouped query has no group for such a key,
- * so on the first miss the original plan is executed once and its answer is
- * cached: with correlation by equalities only, every missing key gets the
- * same one.
+ * which on each rescan returns the rows of s whose key equals the parameter.
+ * Because the upper part only sees the rows of the requested key, aggregates
+ * over an empty input (the COUNT bug), errors raised by the target list and
+ * aggregates for other keys, and "more than one row" errors behave as in the
+ * original plan. Only the remaining WHERE clauses and the key expressions are
+ * evaluated for all rows, as on the build side of a hash join; SQL doesn't
+ * fix the evaluation order of WHERE clauses anyway.
  *
  * Locating the original subquery
  * ------------------------------
@@ -31,19 +46,20 @@
  * converted. That tree can't be planned again. So before standard_planner
  * runs, we walk the whole query, find the sublinks that look eligible, and
  * keep a copy of their original subselect. To find that copy again, we stamp
- * the subselect's queryId (unused below the top level) with a tag, and the
- * location of each correlated outer Var with another tag. The planner copies
- * both along, and replace_outer_var() moves the Var's location into the Param
- * it creates, which tells us exactly which SubPlan parameter each correlation
- * clause uses. The tags are removed from the caller's query tree once
+ * the subselect's queryId (unused below the top level) with a tag. The
+ * location of each correlation clause gets a tag too: the planner keeps it
+ * when it preprocesses the clause, so the processed subquery tells us what the
+ * outer operand became - a Param, or an expression over Params when the
+ * parent's FROM item was a subquery the planner pulled up. The rewritten query
+ * takes that operand as it is. An outer Var in the upper part is tagged in its
+ * own location, which replace_outer_var() copies into the Param it creates;
+ * if the parent's pull-up replaced the Var, that tag is lost and the SubPlan
+ * is left alone. The tags are removed from the caller's query tree once
  * planning is over.
  *
- * Planning the decorrelated query
- * -------------------------------
- * The decorrelated query is planned as a new RTE_SUBQUERY of the SubPlan's
- * own query level, and its plan is wrapped in a SubqueryScan, as core does
- * for a subquery in FROM. That way set_plan_references() and SS_finalize_plan()
- * process it with its own PlannerInfo and range table.
+ * The rewritten query replaces the SubPlan's plan and its PlannerInfo in
+ * glob->subplans and glob->subroots, so setrefs, SS_finalize_plan and EXPLAIN
+ * treat it as the plan the SubPlan always had.
  *
  * This version applies the node unconditionally, without any costing, when
  * pg_middleout.force_keyed_lookup is on. It is meant for testing.
@@ -61,7 +77,7 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
-#include "access/transam.h"
+#include "catalog/pg_type.h"
 #include "commands/explain.h"
 #if PG_VERSION_NUM >= 180000
 #include "commands/explain_format.h"
@@ -78,15 +94,12 @@
 #include "optimizer/pathnode.h"
 #include "optimizer/planmain.h"
 #include "optimizer/planner.h"
-#include "parser/parse_clause.h"
-#include "rewrite/rewriteManip.h"
 #include "utils/datum.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/ruleutils.h"
-#include "utils/typcache.h"
 
 #include "pg_middleout.h"
 
@@ -99,6 +112,9 @@
 #define KL_QUERYID_MASK		UINT64CONST(0xFFFFFFFF00000000)
 #define KL_LOCATION_MAX		100000000
 
+/* The subquery s is always the only entry of the rewritten query's rtable */
+#define KL_SOURCE_RTI		1
+
 static bool force_keyed_lookup = false;
 
 static planner_hook_type prev_planner_hook = NULL;
@@ -107,15 +123,14 @@ static uint32 kl_query_counter = 0;
 static int	kl_location_counter = 0;
 
 /*
- * One correlation clause "inner op outer". 'outer' points into the query tree
- * the clause was taken from.
+ * One correlation clause "inner op outer". Its pointers point into the query
+ * tree the clause was taken from.
  */
 typedef struct KLKey
 {
-	Expr	   *inner;			/* expression of the subquery's own level */
+	OpExpr	   *clause;
+	Expr	   *inner;			/* operand of the subquery's own level */
 	Var		   *outer;			/* the correlated Var, varlevelsup == 1 */
-	Oid			opno;			/* hashable, strict equality operator */
-	Oid			inputcollid;
 	bool		inner_is_left;	/* is 'inner' the left operand? */
 } KLKey;
 
@@ -124,8 +139,7 @@ typedef struct KLShape
 {
 	List	   *keys;			/* KLKeys */
 	List	   *rest;			/* the other top-level WHERE conjuncts */
-	bool		aggregated;		/* has aggregates, GROUP BY or HAVING */
-	bool		plain_agg;		/* aggregated, but without GROUP BY */
+	List	   *upper_outer;	/* outer Vars of the upper part */
 } KLShape;
 
 /* An eligible sublink found before planning */
@@ -139,26 +153,15 @@ typedef struct KLCandidate
 typedef struct KLPlanningState
 {
 	List	   *candidates;
+	Bitmapset  *replaced;		/* plan_ids already served by a KeyedLookup */
 	List	   *tagged_queries; /* original subselects we stamped */
 	List	   *tagged_vars;	/* original Vars we stamped ... */
 	List	   *saved_locations;	/* ... and their former locations */
+	List	   *tagged_clauses; /* original correlation clauses we stamped ... */
+	List	   *saved_clause_locations;	/* ... and their former locations */
 } KLPlanningState;
 
 static KLPlanningState *kl_state = NULL;
-
-/*
- * KeyedLookup nodes whose source plan waits to be initialised, with their
- * EState. Kept in TopMemoryContext.
- */
-typedef struct KLPending
-{
-	struct KeyedLookupState *kls;
-	EState	   *estate;
-} KLPending;
-
-static List *kl_pending = NIL;
-static int	kl_executor_depth = 0;
-static ExecutorStart_hook_type prev_ExecutorStart_hook = NULL;
 
 /* Executor state */
 
@@ -173,14 +176,6 @@ typedef struct KLBucket
 	uint32		hash;			/* hash key, must be first */
 	List	   *rows;			/* KLRows in the order they were read */
 } KLBucket;
-
-typedef enum KLPhase
-{
-	KL_PHASE_START,				/* parameters not looked up yet */
-	KL_PHASE_BUCKET,			/* returning matching rows of a bucket */
-	KL_PHASE_MISS,				/* returning the cached miss result */
-	KL_PHASE_DONE
-} KLPhase;
 
 typedef struct KeyedLookupState
 {
@@ -198,19 +193,13 @@ typedef struct KeyedLookupState
 	Datum	   *outer_values;	/* parameter values of the current lookup */
 
 	List	   *param_exprs;	/* ExprStates computing the parameters */
-	Plan	   *source_plan;
-	int			child_eflags;
-	PlanState  *source;			/* the decorrelated plan, see kl_init_source() */
-	PlanState  *missplan;		/* the original plan, or NULL */
-	TupleTableSlot *buildslot;	/* virtual slot of the output shape */
+	PlanState  *source;
 
 	MemoryContext tablecxt;
 	HTAB	   *table;
 	bool		built;
-	List	   *miss_rows;		/* MinimalTuples returned for a missing key */
-	bool		miss_done;
 
-	KLPhase		phase;
+	bool		looked_up;		/* cur_rows is set for the current params */
 	List	   *cur_rows;
 	int			cur_idx;
 	bool		matched;
@@ -301,74 +290,6 @@ kl_outer_ref_walker(Node *node, KLOuterRefContext *context)
 	return expression_tree_walker(node, kl_outer_ref_walker, context);
 }
 
-/*
- * Can evaluating the expression for a row raise an error, or depend on more
- * than the row's values?
- *
- * The decorrelated query evaluates its target list and HAVING for the rows of
- * every key, while the correlated one only does so for the keys it is asked
- * about. SQL guarantees that a target list is only evaluated for rows that
- * pass WHERE, and queries rely on that: in the regression tests, a cast to
- * regclass that fails for a TOAST table name sits in such a target list. So
- * only allow what can't fail: leakproof functions and operators, built-in
- * aggregates and plain structural nodes. WHERE has no such guarantee - the
- * planner orders its clauses by cost - so the remaining WHERE clauses are not
- * checked.
- */
-static bool
-kl_unsafe_walker(Node *node, void *context)
-{
-	if (node == NULL)
-		return false;
-
-	switch (nodeTag(node))
-	{
-		case T_List:
-		case T_TargetEntry:
-		case T_Var:
-		case T_Const:
-		case T_Param:
-		case T_RelabelType:
-		case T_BoolExpr:
-		case T_NullTest:
-		case T_BooleanTest:
-		case T_CaseExpr:
-		case T_CaseWhen:
-		case T_CaseTestExpr:
-		case T_CoalesceExpr:
-		case T_RowExpr:
-		case T_ArrayExpr:
-		case T_FieldSelect:
-			break;
-		case T_Aggref:
-			/* Built-in aggregates over safe arguments */
-			if (((Aggref *) node)->aggfnoid >= FirstNormalObjectId)
-				return true;
-			break;
-		case T_FuncExpr:
-			if (!get_func_leakproof(((FuncExpr *) node)->funcid))
-				return true;
-			break;
-		case T_OpExpr:
-		case T_DistinctExpr:
-		case T_NullIfExpr:
-			set_opfuncid((OpExpr *) node);
-			if (!get_func_leakproof(((OpExpr *) node)->opfuncid))
-				return true;
-			break;
-		case T_ScalarArrayOpExpr:
-			set_sa_opfuncid((ScalarArrayOpExpr *) node);
-			if (!get_func_leakproof(((ScalarArrayOpExpr *) node)->opfuncid))
-				return true;
-			break;
-		default:
-			/* Anything else, including sublinks and coercions, may fail */
-			return true;
-	}
-
-	return expression_tree_walker(node, kl_unsafe_walker, context);
-}
-
 static bool
 kl_expr_has_outer_refs(Node *node)
 {
@@ -377,13 +298,55 @@ kl_expr_has_outer_refs(Node *node)
 	return kl_outer_ref_walker(node, &context);
 }
 
+/*
+ * Sublinks and CTEs anywhere in the subquery would become subplans of the
+ * rewritten query, with plan_ids above the one of the SubPlan we serve. The
+ * executor initialises subplans in plan_id order, so the SubPlan's plan could
+ * not reference them.
+ */
 static bool
-kl_query_has_outer_refs(Query *query)
+kl_subplan_maker_walker(Node *node, void *context)
 {
-	KLOuterRefContext context = {0};
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+		return true;
+	if (IsA(node, Query))
+	{
+		Query	   *query = (Query *) node;
 
-	return query_tree_walker(query, kl_outer_ref_walker, &context,
-							 QTW_EXAMINE_RTES_BEFORE);
+		if (query->cteList != NIL || query->hasSubLinks)
+			return true;
+		return query_tree_walker(query, kl_subplan_maker_walker, context, 0);
+	}
+	return expression_tree_walker(node, kl_subplan_maker_walker, context);
+}
+
+/*
+ * Collect the outer Vars of the upper part of the subquery. Only Vars of the
+ * immediate parent are allowed there: they become Params of the rewritten
+ * query. Returns false if something else references an upper level.
+ */
+static bool
+kl_upper_outer_walker(Node *node, List **vars)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+
+		if (var->varlevelsup == 1)
+			*vars = lappend(*vars, var);
+		return var->varlevelsup > 1;
+	}
+	if (IsA(node, PlaceHolderVar) ||
+		(IsA(node, Aggref) && ((Aggref *) node)->agglevelsup > 0) ||
+		IsA(node, GroupingFunc))
+		return true;
+
+	return expression_tree_walker(node, kl_upper_outer_walker, vars);
 }
 
 static Node *
@@ -392,6 +355,22 @@ kl_strip_relabel(Node *node)
 	while (node && IsA(node, RelabelType))
 		node = (Node *) ((RelabelType *) node)->arg;
 	return node;
+}
+
+/*
+ * Is the operator a strict equality that can be hashed for these operands?
+ */
+static bool
+kl_hashable_equality(OpExpr *opexpr)
+{
+	Oid			lhash;
+	Oid			rhash;
+
+	return list_length(opexpr->args) == 2 && !opexpr->opretset &&
+		op_strict(opexpr->opno) &&
+		op_hashjoinable(opexpr->opno,
+						exprType((Node *) linitial(opexpr->args))) &&
+		get_op_hash_functions(opexpr->opno, &lhash, &rhash);
 }
 
 /*
@@ -408,22 +387,18 @@ kl_match_key(Node *clause)
 	Node	   *sleft;
 	Node	   *sright;
 	KLKey	   *key;
-	Oid			lhash;
-	Oid			rhash;
 
-	if (!IsA(clause, OpExpr))
+	if (!IsA(clause, OpExpr) || !kl_hashable_equality((OpExpr *) clause))
 		return NULL;
 
 	opexpr = (OpExpr *) clause;
-	if (list_length(opexpr->args) != 2 || opexpr->opretset)
-		return NULL;
-
 	left = (Node *) linitial(opexpr->args);
 	right = (Node *) lsecond(opexpr->args);
 	sleft = kl_strip_relabel(left);
 	sright = kl_strip_relabel(right);
 
 	key = palloc0_object(KLKey);
+	key->clause = opexpr;
 	if (IsA(sright, Var) && ((Var *) sright)->varlevelsup == 1 &&
 		!kl_expr_has_outer_refs(left))
 	{
@@ -444,31 +419,18 @@ kl_match_key(Node *clause)
 		return NULL;
 	}
 
-	if (checkExprHasSubLink((Node *) key->inner) ||
-		!op_strict(opexpr->opno) ||
-		!op_hashjoinable(opexpr->opno, exprType(left)) ||
-		!get_op_hash_functions(opexpr->opno, &lhash, &rhash))
-	{
-		pfree(key);
-		return NULL;
-	}
-
-	key->opno = opexpr->opno;
-	key->inputcollid = opexpr->inputcollid;
 	return key;
 }
 
 /*
- * Can the subquery be computed once for all values of its correlation keys?
+ * Can the scan/join part of the subquery be computed once for all values of
+ * its correlation keys?
  *
- * Every reference to an upper query level must sit in a top-level WHERE
- * conjunct "inner = outer_var" (see kl_match_key()). Then dropping those
- * conjuncts and keying the output by the inner expressions gives, for each
- * key, exactly the rows the correlated subquery returns. Anything that works
- * across rows of different keys breaks that: LIMIT, DISTINCT, window
- * functions, grouping sets. Aggregation is fine once the keys are added to
- * GROUP BY. Volatile functions would be evaluated a different number of
- * times, so they are out too.
+ * The FROM list and the WHERE clauses other than the keys may not reference
+ * upper query levels: they are evaluated once, for every key. The upper part
+ * (target list, HAVING, LIMIT and the like) runs per call, so it may
+ * reference the immediate parent. Volatile functions anywhere are out: the
+ * scan/join part would evaluate them a different number of times.
  *
  * The query is not modified.
  */
@@ -477,22 +439,26 @@ kl_analyze_query(Query *query, KLShape *shape)
 {
 	List	   *conjuncts;
 	ListCell   *lc;
+	List	   *saved_tlist;
 	Node	   *saved_quals;
+	Node	   *saved_having;
+	Node	   *saved_limit_count;
+	Node	   *saved_limit_offset;
+	List	   *saved_windows;
+	KLOuterRefContext context = {0};
 	bool		has_outer_refs;
 
 	memset(shape, 0, sizeof(KLShape));
 
 	if (query->commandType != CMD_SELECT || query->utilityStmt != NULL ||
-		query->setOperations != NULL || query->hasWindowFuncs ||
-		query->hasTargetSRFs || query->hasRecursive ||
+		query->setOperations != NULL || query->hasRecursive ||
 		query->hasModifyingCTE || query->hasForUpdate ||
 		query->rowMarks != NIL || query->groupingSets != NIL ||
-		query->distinctClause != NIL || query->limitCount != NULL ||
-		query->limitOffset != NULL || query->jointree == NULL ||
-		query->jointree->quals == NULL)
+		query->jointree == NULL || query->jointree->quals == NULL)
 		return false;
 
-	if (contain_volatile_functions((Node *) query))
+	if (kl_subplan_maker_walker((Node *) query, NULL) ||
+		contain_volatile_functions((Node *) query))
 		return false;
 
 	conjuncts = make_ands_implicit((Expr *) query->jointree->quals);
@@ -510,57 +476,42 @@ kl_analyze_query(Query *query, KLShape *shape)
 	if (shape->keys == NIL)
 		return false;
 
-	/* Nothing but the key clauses may reference an upper level */
+	/* The scan/join part without the keys may not reference upper levels */
+	saved_tlist = query->targetList;
 	saved_quals = query->jointree->quals;
+	saved_having = query->havingQual;
+	saved_limit_count = query->limitCount;
+	saved_limit_offset = query->limitOffset;
+	saved_windows = query->windowClause;
+
+	query->targetList = NIL;
 	query->jointree->quals = shape->rest == NIL ? NULL :
 		(Node *) make_ands_explicit(shape->rest);
-	has_outer_refs = kl_query_has_outer_refs(query);
+	query->havingQual = NULL;
+	query->limitCount = NULL;
+	query->limitOffset = NULL;
+	query->windowClause = NIL;
+
+	has_outer_refs = query_tree_walker(query, kl_outer_ref_walker, &context,
+									   QTW_EXAMINE_RTES_BEFORE);
+
+	query->targetList = saved_tlist;
 	query->jointree->quals = saved_quals;
+	query->havingQual = saved_having;
+	query->limitCount = saved_limit_count;
+	query->limitOffset = saved_limit_offset;
+	query->windowClause = saved_windows;
+
 	if (has_outer_refs)
 		return false;
 
-	shape->aggregated = (query->hasAggs || query->groupClause != NIL ||
-						 query->havingQual != NULL);
-	shape->plain_agg = shape->aggregated && query->groupClause == NIL;
-
-	/*
-	 * For a plain aggregate a missing key gets the aggregate over an empty
-	 * input. With HAVING, a key whose group HAVING rejects must get no row
-	 * instead, and the lookup can't tell the two apart.
-	 */
-	if (shape->plain_agg && query->havingQual != NULL)
+	/* The upper part may reference the parent's columns only */
+	if (kl_upper_outer_walker((Node *) query->targetList, &shape->upper_outer) ||
+		kl_upper_outer_walker(query->havingQual, &shape->upper_outer) ||
+		kl_upper_outer_walker(query->limitCount, &shape->upper_outer) ||
+		kl_upper_outer_walker(query->limitOffset, &shape->upper_outer) ||
+		kl_upper_outer_walker((Node *) query->windowClause, &shape->upper_outer))
 		return false;
-
-	if (kl_unsafe_walker((Node *) query->targetList, NULL) ||
-		kl_unsafe_walker(query->havingQual, NULL))
-		return false;
-
-	if (shape->aggregated)
-	{
-		/*
-		 * The keys go to GROUP BY, which compares them with the default
-		 * equality of their type. It must agree with the correlation
-		 * operator, and a nondeterministic collation could merge values
-		 * that the operator tells apart.
-		 */
-		foreach(lc, shape->keys)
-		{
-			KLKey	   *key = (KLKey *) lfirst(lc);
-			Oid			keytype = exprType((Node *) key->inner);
-			Oid			keycoll = exprCollation((Node *) key->inner);
-			TypeCacheEntry *typentry;
-
-			typentry = lookup_type_cache(keytype, TYPECACHE_EQ_OPR);
-			if (!OidIsValid(typentry->eq_opr) ||
-				!equality_ops_are_compatible(typentry->eq_opr, key->opno))
-				return false;
-
-			if ((OidIsValid(keycoll) && !get_collation_isdeterministic(keycoll)) ||
-				(OidIsValid(key->inputcollid) &&
-				 !get_collation_isdeterministic(key->inputcollid)))
-				return false;
-		}
-	}
 
 	return true;
 }
@@ -580,6 +531,14 @@ kl_next_location_tag(void)
 }
 
 static void
+kl_tag_var(Var *var, KLPlanningState *state)
+{
+	state->tagged_vars = lappend(state->tagged_vars, var);
+	state->saved_locations = lappend_int(state->saved_locations, var->location);
+	var->location = kl_next_location_tag();
+}
+
+static void
 kl_tag_candidate(Query *query, KLPlanningState *state)
 {
 	KLShape		shape;
@@ -595,13 +554,15 @@ kl_tag_candidate(Query *query, KLPlanningState *state)
 
 	foreach(lc, shape.keys)
 	{
-		KLKey	   *key = (KLKey *) lfirst(lc);
+		OpExpr	   *clause = ((KLKey *) lfirst(lc))->clause;
 
-		state->tagged_vars = lappend(state->tagged_vars, key->outer);
-		state->saved_locations = lappend_int(state->saved_locations,
-											 key->outer->location);
-		key->outer->location = kl_next_location_tag();
+		state->tagged_clauses = lappend(state->tagged_clauses, clause);
+		state->saved_clause_locations =
+			lappend_int(state->saved_clause_locations, clause->location);
+		clause->location = kl_next_location_tag();
 	}
+	foreach(lc, shape.upper_outer)
+		kl_tag_var((Var *) lfirst(lc), state);
 
 	state->tagged_queries = lappend(state->tagged_queries, query);
 	query->queryId = KL_QUERYID_MAGIC | (uint64) (++kl_query_counter);
@@ -645,6 +606,12 @@ kl_remove_tags(KLPlanningState *state)
 		Var		   *var = (Var *) list_nth(state->tagged_vars, i);
 
 		var->location = list_nth_int(state->saved_locations, i);
+	}
+	for (i = list_length(state->tagged_clauses) - 1; i >= 0; i--)
+	{
+		OpExpr	   *clause = (OpExpr *) list_nth(state->tagged_clauses, i);
+
+		clause->location = list_nth_int(state->saved_clause_locations, i);
 	}
 
 	foreach(lc, state->tagged_queries)
@@ -700,7 +667,7 @@ kl_planner(Query *parse, const char *query_string, int cursorOptions,
 
 
 /* ----------------------------------------------------------------------------
- * Plan construction
+ * Rewriting the subquery
  * ----------------------------------------------------------------------------
  */
 
@@ -712,10 +679,10 @@ keyed_lookup_enabled(void)
 }
 
 bool
-is_keyed_lookup_plan(Plan *plan)
+keyed_lookup_done(SubPlan *splan)
 {
-	return plan != NULL && IsA(plan, CustomScan) &&
-		((CustomScan *) plan)->methods == &kl_scan_methods;
+	return kl_state != NULL &&
+		bms_is_member(splan->plan_id, kl_state->replaced);
 }
 
 static KLCandidate *
@@ -739,7 +706,7 @@ kl_find_candidate(uint64 tag)
 typedef struct KLParamSearch
 {
 	int			location;
-	int			paramid;
+	Param	   *param;
 	bool		ambiguous;
 } KLParamSearch;
 
@@ -757,9 +724,10 @@ kl_param_walker(Node *node, KLParamSearch *context)
 		if (param->paramkind == PARAM_EXEC &&
 			param->location == context->location)
 		{
-			if (context->paramid >= 0 && context->paramid != param->paramid)
+			if (context->param != NULL &&
+				context->param->paramid != param->paramid)
 				context->ambiguous = true;
-			context->paramid = param->paramid;
+			context->param = param;
 		}
 		return false;
 	}
@@ -769,130 +737,455 @@ kl_param_walker(Node *node, KLParamSearch *context)
 	return expression_tree_walker(node, kl_param_walker, context);
 }
 
-/*
- * Plan the decorrelated query as a new subquery RTE of 'subroot' and return a
- * SubqueryScan over its plan, or NULL if the result doesn't have the expected
- * shape. In the latter case the RTE stays in the range table unused, which
- * does no harm.
- */
-static SubqueryScan *
-kl_plan_source(PlannerInfo *subroot, Query *query)
+typedef struct KLClauseSearch
 {
-	PlannerGlobal *glob = subroot->glob;
-	Index		rti = list_length(subroot->parse->rtable) + 1;
-	RangeTblEntry *rte;
-	RelOptInfo *rel;
-	RelOptInfo *final_rel;
-	List	   *colnames = NIL;
-	List	   *tlist = NIL;
-	Plan	   *plan;
-	SubqueryScan *scan;
+	int			location;
+	OpExpr	   *clause;
+	bool		ambiguous;
+} KLClauseSearch;
+
+/* Find the processed form of the correlation clause with the given location */
+static bool
+kl_clause_walker(Node *node, KLClauseSearch *context)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, OpExpr) && ((OpExpr *) node)->location == context->location)
+	{
+		if (context->clause != NULL && !equal(context->clause, node))
+			context->ambiguous = true;
+		context->clause = (OpExpr *) node;
+	}
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, kl_clause_walker, context, 0);
+
+	return expression_tree_walker(node, kl_clause_walker, context);
+}
+
+static bool
+kl_collect_params_walker(Node *node, Bitmapset **params)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Param) && ((Param *) node)->paramkind == PARAM_EXEC)
+		*params = bms_add_member(*params, ((Param *) node)->paramid);
+	return expression_tree_walker(node, kl_collect_params_walker, params);
+}
+
+/* Columns of s, and the Params that replace the parent's Vars */
+typedef struct KLRewriteContext
+{
+	List	   *columns;		/* level-0 Vars the upper part needs */
+	PlannerInfo *subroot;		/* the original planned subquery */
+	Bitmapset  *parParams;		/* parameters of the SubPlan */
+	Bitmapset  *used_params;	/* ... the rewritten query references */
+	bool		failed;
+} KLRewriteContext;
+
+static bool
+kl_collect_columns_walker(Node *node, KLRewriteContext *context)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Var))
+	{
+		if (((Var *) node)->varlevelsup == 0 &&
+			!list_member(context->columns, node))
+			context->columns = lappend(context->columns, node);
+		return false;
+	}
+	return expression_tree_walker(node, kl_collect_columns_walker, context);
+}
+
+static int
+list_index_of(List *list, void *datum)
+{
 	ListCell   *lc;
 
-	if (rti != subroot->simple_rel_array_size)
+	foreach(lc, list)
+	{
+		if (equal(lfirst(lc), datum))
+			return foreach_current_index(lc);
+	}
+	return -1;
+}
+
+/*
+ * Turn the upper part of the subquery into one over s: its own Vars become
+ * Vars of s, the parent's Vars become the SubPlan's Params.
+ */
+static Node *
+kl_rewrite_mutator(Node *node, KLRewriteContext *context)
+{
+	if (node == NULL)
 		return NULL;
 
-	foreach(lc, query->targetList)
+	if (IsA(node, Var))
 	{
-		TargetEntry *tle = (TargetEntry *) lfirst(lc);
+		Var		   *var = (Var *) node;
 
-		colnames = lappend(colnames,
-						   makeString(pstrdup(tle->resname ? tle->resname : "?column?")));
+		if (var->varlevelsup == 0)
+		{
+			int			col = list_index_of(context->columns, var);
+
+			if (col < 0)
+			{
+				context->failed = true;
+				return node;
+			}
+			return (Node *) makeVar(KL_SOURCE_RTI, col + 1, var->vartype,
+									var->vartypmod, var->varcollid, 0);
+		}
+		else if (var->varlevelsup == 1)
+		{
+			KLParamSearch search = {var->location, NULL, false};
+
+			kl_param_walker((Node *) context->subroot->parse, &search);
+			if (search.param == NULL || search.ambiguous ||
+				!bms_is_member(search.param->paramid, context->parParams))
+			{
+				context->failed = true;
+				return node;
+			}
+			context->used_params = bms_add_member(context->used_params,
+												  search.param->paramid);
+			return (Node *) copyObject(search.param);
+		}
+
+		context->failed = true;
+		return node;
 	}
+
+	return expression_tree_mutator(node, kl_rewrite_mutator, context);
+}
+
+#if PG_VERSION_NUM >= 180000
+/*
+ * Replace the grouping Vars, which point to the RTE_GROUP entry, with the
+ * grouping expressions, as the planner does in flatten_group_exprs(). The
+ * upper part moves to a new query level that has no RTE_GROUP.
+ */
+typedef struct KLGroupContext
+{
+	Index		group_rti;
+	List	   *groupexprs;
+} KLGroupContext;
+
+static Node *
+kl_flatten_group_mutator(Node *node, KLGroupContext *context)
+{
+	if (node == NULL)
+		return NULL;
+
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+
+		if (var->varlevelsup == 0 && var->varno == context->group_rti)
+			return copyObject(list_nth(context->groupexprs,
+									   var->varattno - 1));
+		return node;
+	}
+	return expression_tree_mutator(node, kl_flatten_group_mutator, context);
+}
+
+static void
+kl_flatten_group_rte(Query *query)
+{
+	KLGroupContext context = {0};
+	ListCell   *lc;
+
+	if (!query->hasGroupRTE)
+		return;
+
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+
+		if (rte->rtekind == RTE_GROUP)
+		{
+			RangeTblEntry *dummy = makeNode(RangeTblEntry);
+
+			context.group_rti = foreach_current_index(lc) + 1;
+			context.groupexprs = rte->groupexprs;
+
+			/*
+			 * The entry stays, so that the other range table indexes don't
+			 * move, but as an RTE_RESULT outside the join tree.
+			 */
+			dummy->rtekind = RTE_RESULT;
+			dummy->eref = makeAlias("*RESULT*", NIL);
+			lfirst(lc) = dummy;
+			break;
+		}
+	}
+
+	query->targetList = (List *)
+		kl_flatten_group_mutator((Node *) query->targetList, &context);
+	query->havingQual =
+		kl_flatten_group_mutator(query->havingQual, &context);
+	query->hasGroupRTE = false;
+}
+#endif
+
+/*
+ * Build the rewritten query (see the header comment). Returns NULL if some
+ * outer reference can't be mapped to a SubPlan parameter.
+ */
+static Query *
+kl_rewrite_query(Query *query, KLShape *shape, PlannerInfo *subroot,
+				 SubPlan *splan)
+{
+	KLRewriteContext context = {0};
+	Query	   *s;
+	Query	   *top;
+	RangeTblEntry *rte;
+	RangeTblRef *rtr;
+	List	   *colnames = NIL;
+	List	   *quals = NIL;
+	int			ncolumns;
+	ListCell   *lc;
+	int			i;
+
+#if PG_VERSION_NUM >= 180000
+	kl_flatten_group_rte(query);
+#endif
+
+	context.subroot = subroot;
+	foreach(lc, splan->parParam)
+		context.parParams = bms_add_member(context.parParams, lfirst_int(lc));
+
+	/* Columns of s: whatever the upper part needs, then the keys */
+	kl_collect_columns_walker((Node *) query->targetList, &context);
+	kl_collect_columns_walker(query->havingQual, &context);
+	kl_collect_columns_walker(query->limitCount, &context);
+	kl_collect_columns_walker(query->limitOffset, &context);
+	kl_collect_columns_walker((Node *) query->windowClause, &context);
+	ncolumns = list_length(context.columns);
+
+	s = copyObject(query);
+	s->targetList = NIL;
+	i = 0;
+	foreach(lc, context.columns)
+	{
+		char	   *name = psprintf("kl_col%d", ++i);
+
+		s->targetList = lappend(s->targetList,
+								makeTargetEntry((Expr *) copyObject(lfirst(lc)),
+												i, name, false));
+		colnames = lappend(colnames, makeString(pstrdup(name)));
+	}
+	i = 0;
+	foreach(lc, shape->keys)
+	{
+		KLKey	   *key = (KLKey *) lfirst(lc);
+		char	   *name = psprintf("kl_key%d", ++i);
+
+		s->targetList = lappend(s->targetList,
+								makeTargetEntry((Expr *) copyObject(key->inner),
+												list_length(s->targetList) + 1,
+												name, false));
+		colnames = lappend(colnames, makeString(pstrdup(name)));
+	}
+
+	s->jointree->quals = shape->rest == NIL ? NULL :
+		(Node *) make_ands_explicit(copyObject(shape->rest));
+	s->groupClause = NIL;
+	s->groupDistinct = false;
+	s->havingQual = NULL;
+	s->sortClause = NIL;
+	s->distinctClause = NIL;
+	s->hasDistinctOn = false;
+	s->windowClause = NIL;
+	s->hasAggs = false;
+	s->hasWindowFuncs = false;
+	s->hasTargetSRFs = false;
+	s->limitCount = NULL;
+	s->limitOption = LIMIT_OPTION_COUNT;
+	/* OFFSET 0 keeps s from being pulled up and quals from being pushed in */
+	s->limitOffset = (Node *) makeConst(INT8OID, -1, InvalidOid,
+										sizeof(int64), Int64GetDatum(0),
+										false, FLOAT8PASSBYVAL);
+	s->queryId = 0;
 
 	rte = makeNode(RangeTblEntry);
 	rte->rtekind = RTE_SUBQUERY;
-	rte->subquery = copyObject(query);
+	rte->subquery = s;
 	rte->alias = makeAlias("keyed_lookup", NIL);
 	rte->eref = makeAlias("keyed_lookup", colnames);
 	rte->lateral = false;
 	rte->inh = false;
-	rte->inFromCl = false;
+	rte->inFromCl = true;
 
-	subroot->parse->rtable = lappend(subroot->parse->rtable, rte);
-	expand_planner_arrays(subroot, 1);
-	subroot->simple_rte_array[rti] = rte;
-	rel = build_simple_rel(subroot, rti, NULL);
+	rtr = makeNode(RangeTblRef);
+	rtr->rtindex = KL_SOURCE_RTI;
 
-#if PG_VERSION_NUM >= 190000
-	rel->subroot = subquery_planner(glob, query,
-									choose_plan_name(glob, "keyed_lookup", false),
-									subroot, NULL, false, 0.0, NULL);
-#else
-	rel->subroot = subquery_planner(glob, query, subroot, false, 0.0, NULL);
-#endif
-
-	/* The query is uncorrelated, so it can't have asked for parameters */
-	if (subroot->plan_params != NIL)
-		elog(ERROR, "decorrelated subquery references an upper query level");
-
-	final_rel = fetch_upper_rel(rel->subroot, UPPERREL_FINAL, NULL);
-	plan = create_plan(rel->subroot, final_rel->cheapest_total_path);
-
-	if (list_length(plan->targetlist) != list_length(query->targetList))
-		return NULL;
-
-	foreach(lc, plan->targetlist)
+	/*
+	 * The correlation clauses, now over s. The outer operand comes from the
+	 * processed subquery, where the planner has already turned it into Params.
+	 */
+	i = 0;
+	foreach(lc, shape->keys)
 	{
-		TargetEntry *tle = (TargetEntry *) lfirst(lc);
+		KLKey	   *key = (KLKey *) lfirst(lc);
+		KLClauseSearch search = {key->clause->location, NULL, false};
+		OpExpr	   *clause;
+		Node	   *inner;
+		Node	   *outer;
 
-		tlist = lappend(tlist,
-						makeTargetEntry((Expr *) makeVarFromTargetEntry(rti, tle),
-										tle->resno,
-										tle->resname ? pstrdup(tle->resname) : NULL,
-										false));
+		kl_clause_walker((Node *) subroot->parse, &search);
+		if (search.clause == NULL || search.ambiguous ||
+			!kl_hashable_equality(search.clause))
+			return NULL;
+
+		clause = (OpExpr *) copyObject(search.clause);
+		outer = key->inner_is_left ? lsecond(clause->args) :
+			linitial(clause->args);
+		if (contain_var_clause(outer) || contain_volatile_functions(outer))
+			return NULL;
+		kl_collect_params_walker(outer, &context.used_params);
+
+		inner = (Node *) makeVar(KL_SOURCE_RTI, ncolumns + (++i),
+								 exprType((Node *) key->inner),
+								 exprTypmod((Node *) key->inner),
+								 exprCollation((Node *) key->inner), 0);
+		clause->args = key->inner_is_left ?
+			list_make2(inner, outer) : list_make2(outer, inner);
+		quals = lappend(quals, clause);
 	}
 
-	scan = makeNode(SubqueryScan);
-	scan->scan.plan.targetlist = tlist;
-	scan->scan.plan.qual = NIL;
-	scan->scan.plan.lefttree = NULL;
-	scan->scan.plan.righttree = NULL;
-	scan->scan.scanrelid = rti;
-	scan->subplan = plan;
-	scan->scanstatus = SUBQUERY_SCAN_UNKNOWN;
-	scan->scan.plan.startup_cost = plan->startup_cost;
-	scan->scan.plan.total_cost = plan->total_cost +
-		cpu_tuple_cost * plan->plan_rows;
-	scan->scan.plan.plan_rows = plan->plan_rows;
-	scan->scan.plan.plan_width = plan->plan_width;
-	scan->scan.plan.parallel_aware = false;
-	scan->scan.plan.parallel_safe = plan->parallel_safe;
+	top = makeNode(Query);
+	top->commandType = CMD_SELECT;
+	top->querySource = QSRC_ORIGINAL;
+	top->canSetTag = true;
+	top->rtable = list_make1(rte);
+	top->jointree = makeFromExpr(list_make1(rtr),
+								 (Node *) make_ands_explicit(quals));
+	top->targetList = (List *)
+		kl_rewrite_mutator((Node *) query->targetList, &context);
+	top->havingQual = kl_rewrite_mutator(query->havingQual, &context);
+	top->limitCount = kl_rewrite_mutator(query->limitCount, &context);
+	top->limitOffset = kl_rewrite_mutator(query->limitOffset, &context);
+	top->windowClause = (List *)
+		kl_rewrite_mutator((Node *) query->windowClause, &context);
+	top->groupClause = query->groupClause;
+	top->groupDistinct = query->groupDistinct;
+	top->sortClause = query->sortClause;
+	top->distinctClause = query->distinctClause;
+	top->hasDistinctOn = query->hasDistinctOn;
+	top->limitOption = query->limitOption;
+	top->hasAggs = query->hasAggs;
+	top->hasWindowFuncs = query->hasWindowFuncs;
+	top->hasTargetSRFs = query->hasTargetSRFs;
 
-	return scan;
+	if (context.failed)
+		return NULL;
+
+	/*
+	 * The rewritten query must use exactly the SubPlan's parameters: they are
+	 * what the SubPlan passes in on every call.
+	 */
+	if (!bms_equal(context.used_params, context.parParams))
+		return NULL;
+
+	return top;
 }
 
-/*
- * Replace the plan of a correlated SubPlan with a KeyedLookup, if possible.
- * Returns true if it did.
+
+/* ----------------------------------------------------------------------------
+ * Plan construction
+ * ----------------------------------------------------------------------------
  */
+
+/*
+ * Is the clause "s.column op outer", with a hashable, strict equality and an
+ * outer operand that doesn't depend on s (Params, constants)? Then return the
+ * column number and the outer operand.
+ */
+static bool
+kl_match_lookup_clause(Node *clause, AttrNumber *col, Expr **outer,
+					   bool *inner_is_left)
+{
+	OpExpr	   *opexpr;
+	Node	   *left;
+	Node	   *right;
+
+	if (!IsA(clause, OpExpr) || !kl_hashable_equality((OpExpr *) clause))
+		return false;
+
+	opexpr = (OpExpr *) clause;
+	left = (Node *) linitial(opexpr->args);
+	right = (Node *) lsecond(opexpr->args);
+
+	if (IsA(kl_strip_relabel(left), Var) &&
+		((Var *) kl_strip_relabel(left))->varno == KL_SOURCE_RTI &&
+		!contain_var_clause(right) && !contain_volatile_functions(right))
+	{
+		*col = ((Var *) kl_strip_relabel(left))->varattno;
+		*outer = (Expr *) right;
+		*inner_is_left = true;
+		return true;
+	}
+	if (IsA(kl_strip_relabel(right), Var) &&
+		((Var *) kl_strip_relabel(right))->varno == KL_SOURCE_RTI &&
+		!contain_var_clause(left) && !contain_volatile_functions(left))
+	{
+		*col = ((Var *) kl_strip_relabel(right))->varattno;
+		*outer = (Expr *) left;
+		*inner_is_left = false;
+		return true;
+	}
+	return false;
+}
+
+/* Find the plan node pointer that holds the Subquery Scan on s */
+static Plan **
+kl_find_source_scan(Plan **planp)
+{
+	Plan	   *plan = *planp;
+	Plan	  **found;
+
+	if (plan == NULL)
+		return NULL;
+	if (IsA(plan, SubqueryScan) &&
+		((SubqueryScan *) plan)->scan.scanrelid == KL_SOURCE_RTI)
+		return planp;
+
+	if ((found = kl_find_source_scan(&plan->lefttree)) != NULL)
+		return found;
+	return kl_find_source_scan(&plan->righttree);
+}
+
 bool
 keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan)
 {
 	PlannerGlobal *glob = root->glob;
 	PlannerInfo *subroot;
+	PlannerInfo *newroot;
 	KLCandidate *cand;
 	Plan	   *orig_plan;
 	Query	   *query;
 	KLShape		shape;
-	List	   *params = NIL;
+	RelOptInfo *final_rel;
+	Path	   *best_path;
+	Plan	   *plan;
+	Plan	  **scanp;
+	SubqueryScan *scan;
+	CustomScan *cscan;
 	List	   *keycols = NIL;
 	List	   *opnos = NIL;
 	List	   *collations = NIL;
 	List	   *inner_is_left = NIL;
-	Bitmapset  *covered = NULL;
-	SubqueryScan *source;
-	CustomScan *cscan;
+	List	   *params = NIL;
+	List	   *other_quals = NIL;
 	List	   *scan_tlist = NIL;
-	List	   *out_tlist = NIL;
-	int			ncols_query;
-	int			ncols_out;
+	int			nsubplans;
+	double		tuple_fraction;
 	ListCell   *lc;
-	ListCell   *lc2;
-	ListCell   *lc3;
-	int			i;
 
-	if (!keyed_lookup_enabled())
+	if (!keyed_lookup_enabled() || keyed_lookup_done(splan))
 		return false;
 
 	if (splan->args == NIL || splan->useHashTable ||
@@ -901,202 +1194,170 @@ keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan)
 
 	subroot = (PlannerInfo *) list_nth(glob->subroots, splan->plan_id - 1);
 	cand = kl_find_candidate(subroot->parse->queryId);
-	if (cand == NULL)
+	if (cand == NULL || subroot->parent_root == NULL)
 		return false;
 
 	orig_plan = (Plan *) list_nth(glob->subplans, splan->plan_id - 1);
-	if (orig_plan == NULL || is_keyed_lookup_plan(orig_plan))
+	if (orig_plan == NULL)
 		return false;
 
 	query = copyObject(cand->query);
 	if (!kl_analyze_query(query, &shape))
 		return false;
 
-	/*
-	 * Map each correlation clause to the SubPlan parameter that replaced its
-	 * outer Var, and make sure the SubPlan has no other parameters.
-	 */
-	foreach(lc, shape.keys)
-	{
-		KLKey	   *key = (KLKey *) lfirst(lc);
-		KLParamSearch search = {key->outer->location, -1, false};
-		Param	   *param;
-		Node	   *arg = NULL;
-
-		kl_param_walker((Node *) subroot->parse, &search);
-		if (search.paramid < 0 || search.ambiguous)
-			return false;
-
-		forboth(lc2, splan->parParam, lc3, splan->args)
-		{
-			if (lfirst_int(lc2) == search.paramid)
-			{
-				arg = (Node *) lfirst(lc3);
-				break;
-			}
-		}
-		if (arg == NULL)
-			return false;
-
-		param = makeNode(Param);
-		param->paramkind = PARAM_EXEC;
-		param->paramid = search.paramid;
-		param->paramtype = exprType(arg);
-		param->paramtypmod = exprTypmod(arg);
-		param->paramcollid = exprCollation(arg);
-		param->location = -1;
-		params = lappend(params, param);
-		covered = bms_add_member(covered, search.paramid);
-	}
-	foreach(lc, splan->parParam)
-	{
-		if (!bms_is_member(lfirst_int(lc), covered))
-			return false;
-	}
-
-	/*
-	 * The output must have the shape of the original plan. For EXISTS the
-	 * planner may have dropped the target list altogether.
-	 */
-	ncols_query = list_length(query->targetList);
-	ncols_out = list_length(orig_plan->targetlist);
-	if (ncols_out != 0 && ncols_out != ncols_query)
+	query = kl_rewrite_query(query, &shape, subroot, splan);
+	if (query == NULL)
 		return false;
 
-	/* Build the decorrelated query */
-	query->jointree->quals = shape.rest == NIL ? NULL :
-		(Node *) make_ands_explicit(shape.rest);
+	/* The same fractions make_subplan() uses */
+	if (splan->subLinkType == EXISTS_SUBLINK)
+		tuple_fraction = 1.0;
+	else if (splan->subLinkType == ALL_SUBLINK ||
+			 splan->subLinkType == ANY_SUBLINK)
+		tuple_fraction = 0.5;
+	else
+		tuple_fraction = 0.0;
 
-	i = 0;
-	foreach(lc, shape.keys)
-	{
-		KLKey	   *key = (KLKey *) lfirst(lc);
-		TargetEntry *tle;
-
-		tle = makeTargetEntry((Expr *) copyObject(key->inner),
-							  list_length(query->targetList) + 1,
-							  psprintf("kl_key%d", ++i),
-							  false);
-		query->targetList = lappend(query->targetList, tle);
-
-		if (shape.aggregated)
-		{
-			Oid			keytype = exprType((Node *) key->inner);
-			TypeCacheEntry *typentry;
-			SortGroupClause *sgc;
-
-			typentry = lookup_type_cache(keytype,
-										 TYPECACHE_EQ_OPR | TYPECACHE_LT_OPR |
-										 TYPECACHE_HASH_PROC);
-			sgc = makeNode(SortGroupClause);
-			sgc->tleSortGroupRef = assignSortGroupRef(tle, query->targetList);
-			sgc->eqop = typentry->eq_opr;
-			sgc->sortop = typentry->lt_opr;
-			sgc->nulls_first = false;
-			sgc->hashable = OidIsValid(typentry->hash_proc) &&
-				op_hashjoinable(typentry->eq_opr, keytype);
-			query->groupClause = lappend(query->groupClause, sgc);
-		}
-
-		keycols = lappend_int(keycols, tle->resno);
-		opnos = lappend_oid(opnos, key->opno);
-		collations = lappend_oid(collations, key->inputcollid);
-		inner_is_left = lappend_int(inner_is_left, key->inner_is_left ? 1 : 0);
-	}
-
-	source = kl_plan_source(subroot, query);
-	if (source == NULL)
+	/*
+	 * Plan the rewritten query at the level of the original one. It has no
+	 * outer Vars left - they are Params already - so it asks the parent for
+	 * nothing. It must not create subplans either (see
+	 * kl_subplan_maker_walker()); if it did, give up and leave them unused.
+	 */
+	nsubplans = list_length(glob->subplans);
+#if PG_VERSION_NUM >= 190000
+	/*
+	 * A name of its own: extensions such as pg_plan_advice keep per-name
+	 * state about the range table of the original subquery.
+	 */
+	newroot = subquery_planner(glob, query,
+							   choose_plan_name(glob,
+												psprintf("%s_kl", splan->plan_name),
+												false),
+							   subroot->parent_root, NULL, false,
+							   tuple_fraction, NULL);
+#else
+	newroot = subquery_planner(glob, query, subroot->parent_root, false,
+							   tuple_fraction, NULL);
+#endif
+	if (list_length(glob->subplans) != nsubplans ||
+		subroot->parent_root->plan_params != NIL)
 		return false;
 
-	/* Output columns and keys must have the types we expect */
-	for (i = 0; i < ncols_out; i++)
-	{
-		TargetEntry *otle = (TargetEntry *) list_nth(orig_plan->targetlist, i);
-		TargetEntry *stle = (TargetEntry *) list_nth(source->subplan->targetlist, i);
+	final_rel = fetch_upper_rel(newroot, UPPERREL_FINAL, NULL);
+	best_path = final_rel->cheapest_total_path;
+	plan = create_plan(newroot, best_path);
 
-		if (exprType((Node *) otle->expr) != exprType((Node *) stle->expr))
-			return false;
-	}
-	i = 0;
-	foreach(lc, shape.keys)
+	/* The SubPlan reads the output by position; keep its shape */
+	if (splan->subLinkType != EXISTS_SUBLINK)
 	{
-		KLKey	   *key = (KLKey *) lfirst(lc);
-		TargetEntry *stle;
+		ListCell   *lc2;
 
-		stle = (TargetEntry *) list_nth(source->subplan->targetlist,
-										list_nth_int(keycols, i++) - 1);
-		if (exprType((Node *) stle->expr) != exprType((Node *) key->inner))
+		if (list_length(plan->targetlist) != list_length(orig_plan->targetlist))
 			return false;
+		forboth(lc, plan->targetlist, lc2, orig_plan->targetlist)
+		{
+			if (exprType((Node *) ((TargetEntry *) lfirst(lc))->expr) !=
+				exprType((Node *) ((TargetEntry *) lfirst(lc2))->expr))
+				return false;
+		}
 	}
 
 	/* Don't make a parallel-safe SubPlan parallel-unsafe */
-	if (orig_plan->parallel_safe && !source->scan.plan.parallel_safe)
+	if (orig_plan->parallel_safe && !plan->parallel_safe)
 		return false;
 
-	/*
-	 * The output columns are the first columns of the decorrelated query.
-	 * Describe them with Vars of its RTE rather than with copies of the
-	 * original target list: that one may hold Params that are only valid
-	 * inside the original plan, such as the outputs of its own initPlans.
-	 */
-	for (i = 0; i < ncols_out; i++)
-	{
-		TargetEntry *otle = (TargetEntry *) list_nth(orig_plan->targetlist, i);
-		Var		   *var;
+	/* Find the Subquery Scan on s and split its filter into lookup keys */
+	scanp = kl_find_source_scan(&plan);
+	if (scanp == NULL)
+		return false;
+	scan = (SubqueryScan *) *scanp;
 
-		var = makeVar(source->scan.scanrelid, i + 1,
-					  exprType((Node *) otle->expr),
-					  exprTypmod((Node *) otle->expr),
-					  exprCollation((Node *) otle->expr),
-					  0);
+	foreach(lc, scan->scan.plan.qual)
+	{
+		Node	   *clause = (Node *) lfirst(lc);
+		AttrNumber	col;
+		Expr	   *outer;
+		bool		left;
+
+		if (kl_match_lookup_clause(clause, &col, &outer, &left))
+		{
+			keycols = lappend_int(keycols, col);
+			opnos = lappend_oid(opnos, ((OpExpr *) clause)->opno);
+			collations = lappend_oid(collations,
+									 ((OpExpr *) clause)->inputcollid);
+			inner_is_left = lappend_int(inner_is_left, left ? 1 : 0);
+			params = lappend(params, copyObject(outer));
+		}
+		else
+			other_quals = lappend(other_quals, clause);
+	}
+	if (keycols == NIL)
+		return false;
+
+	/* The scan tuple is the whole row of s */
+	foreach(lc, scan->subplan->targetlist)
+	{
+		TargetEntry *tle = (TargetEntry *) lfirst(lc);
+
 		scan_tlist = lappend(scan_tlist,
-							 makeTargetEntry((Expr *) var, i + 1,
-											 otle->resname ? pstrdup(otle->resname) : NULL,
+							 makeTargetEntry((Expr *) makeVarFromTargetEntry(KL_SOURCE_RTI, tle),
+											 tle->resno,
+											 tle->resname ? pstrdup(tle->resname) : NULL,
 											 false));
-		out_tlist = lappend(out_tlist,
-							makeTargetEntry((Expr *) copyObject(var), i + 1,
-											otle->resname ? pstrdup(otle->resname) : NULL,
-											otle->resjunk));
 	}
 
+	/*
+	 * The lookup takes over the filter and the projection of the scan, so the
+	 * projection is computed for the rows of the requested key only. The scan
+	 * below returns the rows of s as they are.
+	 */
 	cscan = makeNode(CustomScan);
 	cscan->scan.scanrelid = 0;
-	cscan->scan.plan.targetlist = out_tlist;
+	cscan->scan.plan.targetlist = scan->scan.plan.targetlist;
+	cscan->scan.plan.qual = other_quals;
 	cscan->custom_scan_tlist = scan_tlist;
-	cscan->custom_plans = list_make1(source);
-	if (shape.plain_agg)
-	{
-		/*
-		 * The original plan becomes a child, but its initPlans (for example,
-		 * those of a min/max aggregate) can only be attached to the top of a
-		 * query level: finalize_plan() expects a child's params to be valid
-		 * at its parent. Move them up to the new top.
-		 */
-		cscan->scan.plan.initPlan = orig_plan->initPlan;
-		orig_plan->initPlan = NIL;
-		cscan->custom_plans = lappend(cscan->custom_plans, orig_plan);
-	}
+	cscan->custom_plans = list_make1(scan);
 	cscan->custom_exprs = params;
-	cscan->custom_private = list_make5(keycols, opnos, collations,
-									   inner_is_left,
-									   makeInteger(shape.plain_agg ? 1 : 0));
+	cscan->custom_private = list_make4(keycols, opnos, collations,
+									   inner_is_left);
 	cscan->methods = &kl_scan_methods;
 	cscan->flags = 0;
 
-	cscan->scan.plan.startup_cost = source->scan.plan.total_cost;
+	cscan->scan.plan.startup_cost = scan->subplan->total_cost;
 	cscan->scan.plan.total_cost = cscan->scan.plan.startup_cost +
-		cpu_operator_cost * list_length(shape.keys) + cpu_tuple_cost;
-	cscan->scan.plan.plan_rows = orig_plan->plan_rows;
-	cscan->scan.plan.plan_width = orig_plan->plan_width;
+		scan->scan.plan.plan_rows *
+		(cpu_tuple_cost + cpu_operator_cost * list_length(keycols));
+	cscan->scan.plan.plan_rows = scan->scan.plan.plan_rows;
+	cscan->scan.plan.plan_width = scan->scan.plan.plan_width;
 	cscan->scan.plan.parallel_aware = false;
-	cscan->scan.plan.parallel_safe = orig_plan->parallel_safe;
+	cscan->scan.plan.parallel_safe = scan->scan.plan.parallel_safe;
 
-	lfirst(list_nth_cell(glob->subplans, splan->plan_id - 1)) = cscan;
+	scan->scan.plan.qual = NIL;
+	scan->scan.plan.targetlist = copyObject(scan_tlist);
+	scan->scan.plan.startup_cost = scan->subplan->startup_cost;
+	scan->scan.plan.total_cost = scan->subplan->total_cost;
+	scan->scan.plan.plan_rows = scan->subplan->plan_rows;
 
-	elog(DEBUG1, "keyed lookup replaced SubPlan %s (%d key(s), %s)",
-		 splan->plan_name, list_length(shape.keys),
-		 shape.plain_agg ? "plain aggregate" :
-		 shape.aggregated ? "grouped" : "not aggregated");
+	*scanp = (Plan *) cscan;
+
+	/* The rewritten query is now the SubPlan's query */
+	lfirst(list_nth_cell(glob->subplans, splan->plan_id - 1)) = plan;
+	lfirst(list_nth_cell(glob->subroots, splan->plan_id - 1)) = newroot;
+	lfirst(list_nth_cell(glob->subpaths, splan->plan_id - 1)) = best_path;
+
+	/*
+	 * The SubPlan's parameters come from the parent level, but the planner
+	 * doesn't know newroot uses them: they were already Params, not outer
+	 * Vars. Let SS_finalize_plan() accept them.
+	 */
+	newroot->outer_params = bms_union(newroot->outer_params,
+									  subroot->outer_params);
+
+	kl_state->replaced = bms_add_member(kl_state->replaced, splan->plan_id);
+
+	elog(DEBUG1, "keyed lookup serves SubPlan %s (%d key(s))",
+		 splan->plan_name, list_length(keycols));
 
 	return true;
 }
@@ -1128,8 +1389,7 @@ kl_begin(CustomScanState *node, EState *estate, int eflags)
 	List	   *opnos = (List *) lsecond(cscan->custom_private);
 	List	   *collations = (List *) lthird(cscan->custom_private);
 	List	   *inner_is_left = (List *) lfourth(cscan->custom_private);
-	bool		has_missplan = intVal(list_nth(cscan->custom_private, 4)) != 0;
-	int			child_eflags = eflags & ~(EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK);
+	TupleDesc	scandesc = node->ss.ss_ScanTupleSlot->tts_tupleDescriptor;
 	int			i;
 
 	kls->nkeys = list_length(keycols);
@@ -1143,22 +1403,12 @@ kl_begin(CustomScanState *node, EState *estate, int eflags)
 	kls->keybyval = palloc_array(bool, kls->nkeys);
 	kls->outer_values = palloc_array(Datum, kls->nkeys);
 
-	/* The source plan is initialised later, see kl_init_source() */
-	kls->source_plan = (Plan *) linitial(cscan->custom_plans);
-	kls->child_eflags = child_eflags;
-	node->custom_ps = NIL;
-	if (has_missplan)
-	{
-		kls->missplan = ExecInitNode((Plan *) lsecond(cscan->custom_plans),
-									 estate, child_eflags);
-		node->custom_ps = lappend(node->custom_ps, kls->missplan);
-	}
-
 	for (i = 0; i < kls->nkeys; i++)
 	{
 		Oid			opno = list_nth_oid(opnos, i);
 		Oid			lhash;
 		Oid			rhash;
+		Form_pg_attribute attr;
 
 		kls->keycols[i] = (AttrNumber) list_nth_int(keycols, i);
 		kls->inner_is_left[i] = list_nth_int(inner_is_left, i) != 0;
@@ -1169,138 +1419,31 @@ kl_begin(CustomScanState *node, EState *estate, int eflags)
 			elog(ERROR, "could not find hash functions for operator %u", opno);
 		fmgr_info(kls->inner_is_left[i] ? lhash : rhash, &kls->inner_hash[i]);
 		fmgr_info(kls->inner_is_left[i] ? rhash : lhash, &kls->outer_hash[i]);
-	}
 
-	kls->param_exprs = ExecInitExprList(cscan->custom_exprs, &node->ss.ps);
-	kls->buildslot =
-		ExecInitExtraTupleSlot(estate,
-							   node->ss.ss_ScanTupleSlot->tts_tupleDescriptor,
-							   &TTSOpsVirtual);
-	kls->tablecxt = AllocSetContextCreate(CurrentMemoryContext,
-										  "KeyedLookup",
-										  ALLOCSET_DEFAULT_SIZES);
-	kls->phase = KL_PHASE_START;
-
-	/* Ask kl_ExecutorStart() to initialise the source */
-	{
-		MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
-		KLPending  *pending = palloc_object(KLPending);
-
-		pending->kls = kls;
-		pending->estate = estate;
-		kl_pending = lappend(kl_pending, pending);
-		MemoryContextSwitchTo(oldcxt);
-	}
-}
-
-/*
- * Initialise the source plan.
- *
- * It can't be done in kl_begin(). The executor initialises subplans in
- * plan_id order, and the decorrelated query was planned after the SubPlan
- * this node serves, so the subplans and CTEs of the decorrelated query have
- * higher plan_ids and don't exist yet when this node is initialised. They do
- * once ExecutorStart is over, which is when kl_ExecutorStart() calls this.
- * kl_access() and kl_explain() call it too, for an EState that ExecutorStart
- * didn't create, such as the one of an EvalPlanQual recheck.
- */
-static void
-kl_init_source(KeyedLookupState *kls)
-{
-	EState	   *estate = kls->css.ss.ps.state;
-	MemoryContext oldcxt;
-	TupleDesc	srcdesc;
-	int			i;
-
-	if (kls->source != NULL)
-		return;
-
-	oldcxt = MemoryContextSwitchTo(estate->es_query_cxt);
-
-	kls->source = ExecInitNode(kls->source_plan, estate, kls->child_eflags);
-	kls->css.custom_ps = lcons(kls->source, kls->css.custom_ps);
-
-	srcdesc = ExecGetResultType(kls->source);
-	if (kls->css.ss.ss_ScanTupleSlot->tts_tupleDescriptor->natts > srcdesc->natts)
-		elog(ERROR, "keyed lookup source has fewer columns than its output");
-
-	for (i = 0; i < kls->nkeys; i++)
-	{
-		Form_pg_attribute attr;
-
-		if (kls->keycols[i] < 1 || kls->keycols[i] > srcdesc->natts)
+		if (kls->keycols[i] < 1 || kls->keycols[i] > scandesc->natts)
 			elog(ERROR, "keyed lookup key column %d is out of range",
 				 kls->keycols[i]);
-		attr = TupleDescAttr(srcdesc, kls->keycols[i] - 1);
+		attr = TupleDescAttr(scandesc, kls->keycols[i] - 1);
 		kls->keylen[i] = attr->attlen;
 		kls->keybyval[i] = attr->attbyval;
 	}
 
-	MemoryContextSwitchTo(oldcxt);
+	kls->source = ExecInitNode((Plan *) linitial(cscan->custom_plans), estate,
+							   eflags & ~(EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK));
+	node->custom_ps = list_make1(kls->source);
+
+	kls->param_exprs = ExecInitExprList(cscan->custom_exprs, &node->ss.ps);
+	kls->tablecxt = AllocSetContextCreate(CurrentMemoryContext,
+										  "KeyedLookup",
+										  ALLOCSET_DEFAULT_SIZES);
 }
 
-static void
-kl_forget_pending(KeyedLookupState *kls)
-{
-	ListCell   *lc;
-
-	foreach(lc, kl_pending)
-	{
-		KLPending  *pending = (KLPending *) lfirst(lc);
-
-		if (kls == NULL || pending->kls == kls)
-		{
-			kl_pending = foreach_delete_current(kl_pending, lc);
-			pfree(pending);
-		}
-	}
-}
-
-static void
-kl_ExecutorStart(QueryDesc *queryDesc, int eflags)
-{
-	/*
-	 * Outside of any ExecutorStart, entries can only be leftovers of an
-	 * aborted start or of an EState that ExecutorStart didn't create; drop
-	 * them before their EState's address can be reused.
-	 */
-	if (kl_executor_depth == 0)
-		kl_forget_pending(NULL);
-
-	kl_executor_depth++;
-	PG_TRY();
-	{
-		ListCell   *lc;
-
-		if (prev_ExecutorStart_hook)
-			prev_ExecutorStart_hook(queryDesc, eflags);
-		else
-			standard_ExecutorStart(queryDesc, eflags);
-
-		foreach(lc, kl_pending)
-		{
-			KLPending  *pending = (KLPending *) lfirst(lc);
-
-			if (pending->estate != queryDesc->estate)
-				continue;
-
-			kl_init_source(pending->kls);
-			kl_pending = foreach_delete_current(kl_pending, lc);
-			pfree(pending);
-		}
-	}
-	PG_FINALLY();
-	{
-		kl_executor_depth--;
-	}
-	PG_END_TRY();
-}
-
-/* Run the decorrelated plan to completion and hash its rows */
+/* Run the source plan to completion and hash its rows */
 static void
 kl_build(KeyedLookupState *kls)
 {
-	int			ncols = kls->buildslot->tts_tupleDescriptor->natts;
+	TupleTableSlot *scanslot = kls->css.ss.ss_ScanTupleSlot;
+	int			natts = scanslot->tts_tupleDescriptor->natts;
 	HASHCTL		ctl;
 
 	ctl.keysize = sizeof(uint32);
@@ -1326,6 +1469,9 @@ kl_build(KeyedLookupState *kls)
 		if (TupIsNull(slot))
 			break;
 		slot_getallattrs(slot);
+		if (slot->tts_tupleDescriptor->natts != natts)
+			elog(ERROR, "keyed lookup source returned %d columns instead of %d",
+				 slot->tts_tupleDescriptor->natts, natts);
 
 		for (i = 0; i < kls->nkeys; i++)
 		{
@@ -1345,17 +1491,10 @@ kl_build(KeyedLookupState *kls)
 		if (has_null)
 			continue;
 
-		ExecClearTuple(kls->buildslot);
-		memcpy(kls->buildslot->tts_values, slot->tts_values,
-			   ncols * sizeof(Datum));
-		memcpy(kls->buildslot->tts_isnull, slot->tts_isnull,
-			   ncols * sizeof(bool));
-		ExecStoreVirtualTuple(kls->buildslot);
-
 		oldcxt = MemoryContextSwitchTo(kls->tablecxt);
 
 		row = palloc(offsetof(KLRow, keys) + kls->nkeys * sizeof(Datum));
-		row->tuple = ExecCopySlotMinimalTuple(kls->buildslot);
+		row->tuple = ExecCopySlotMinimalTuple(slot);
 		for (i = 0; i < kls->nkeys; i++)
 			row->keys[i] = datumCopy(slot->tts_values[kls->keycols[i] - 1],
 									 kls->keybyval[i], kls->keylen[i]);
@@ -1385,7 +1524,7 @@ kl_start_lookup(KeyedLookupState *kls)
 	kls->cur_rows = NIL;
 	kls->cur_idx = 0;
 	kls->matched = false;
-	kls->phase = KL_PHASE_BUCKET;
+	kls->looked_up = true;
 
 	foreach(lc, kls->param_exprs)
 	{
@@ -1394,7 +1533,10 @@ kl_start_lookup(KeyedLookupState *kls)
 		kls->outer_values[i] = ExecEvalExpr((ExprState *) lfirst(lc),
 											econtext, &isnull);
 		if (isnull)
-			return;				/* no bucket: a miss */
+		{
+			kls->misses++;
+			return;
+		}
 		hash = hash_combine(hash,
 							DatumGetUInt32(FunctionCall1Coll(&kls->outer_hash[i],
 															 kls->collations[i],
@@ -1405,6 +1547,8 @@ kl_start_lookup(KeyedLookupState *kls)
 	bucket = (KLBucket *) hash_search(kls->table, &hash, HASH_FIND, NULL);
 	if (bucket != NULL)
 		kls->cur_rows = bucket->rows;
+	else
+		kls->misses++;
 }
 
 static bool
@@ -1425,89 +1569,38 @@ kl_row_matches(KeyedLookupState *kls, KLRow *row)
 	return true;
 }
 
-/* Execute the original plan once and keep its rows for every missing key */
-static void
-kl_compute_miss(KeyedLookupState *kls)
-{
-	for (;;)
-	{
-		TupleTableSlot *slot = ExecProcNode(kls->missplan);
-		MemoryContext oldcxt;
-
-		if (TupIsNull(slot))
-			break;
-
-		oldcxt = MemoryContextSwitchTo(kls->tablecxt);
-		kls->miss_rows = lappend(kls->miss_rows,
-								 ExecCopySlotMinimalTuple(slot));
-		MemoryContextSwitchTo(oldcxt);
-	}
-	kls->miss_done = true;
-}
-
-static MinimalTuple
-kl_next_tuple(KeyedLookupState *kls)
-{
-	if (kls->phase == KL_PHASE_BUCKET)
-	{
-		while (kls->cur_idx < list_length(kls->cur_rows))
-		{
-			KLRow	   *row = (KLRow *) list_nth(kls->cur_rows, kls->cur_idx++);
-
-			if (kl_row_matches(kls, row))
-			{
-				if (!kls->matched)
-					kls->hits++;
-				kls->matched = true;
-				return row->tuple;
-			}
-		}
-
-		if (kls->matched || kls->missplan == NULL)
-		{
-			if (!kls->matched)
-				kls->misses++;
-			kls->phase = KL_PHASE_DONE;
-			return NULL;
-		}
-
-		kls->misses++;
-		if (!kls->miss_done)
-			kl_compute_miss(kls);
-		kls->phase = KL_PHASE_MISS;
-		kls->cur_rows = kls->miss_rows;
-		kls->cur_idx = 0;
-	}
-
-	if (kls->phase == KL_PHASE_MISS)
-	{
-		if (kls->cur_idx < list_length(kls->cur_rows))
-			return (MinimalTuple) list_nth(kls->cur_rows, kls->cur_idx++);
-		kls->phase = KL_PHASE_DONE;
-	}
-
-	return NULL;
-}
-
 static TupleTableSlot *
 kl_access(ScanState *ss)
 {
 	KeyedLookupState *kls = (KeyedLookupState *) ss;
-	MinimalTuple tuple;
 
 	if (!kls->built)
-	{
-		kl_init_source(kls);
 		kl_build(kls);
-	}
-	if (kls->phase == KL_PHASE_START)
+	if (!kls->looked_up)
 		kl_start_lookup(kls);
 
-	tuple = kl_next_tuple(kls);
-	if (tuple == NULL)
-		return ExecClearTuple(ss->ss_ScanTupleSlot);
+	while (kls->cur_idx < list_length(kls->cur_rows))
+	{
+		KLRow	   *row = (KLRow *) list_nth(kls->cur_rows, kls->cur_idx++);
 
-	return ExecStoreMinimalTuple(tuple, ss->ss_ScanTupleSlot, false);
+		if (kl_row_matches(kls, row))
+		{
+			if (!kls->matched)
+				kls->hits++;
+			kls->matched = true;
+			return ExecStoreMinimalTuple(row->tuple, ss->ss_ScanTupleSlot,
+										 false);
+		}
+	}
+
+	/* A bucket whose rows all belong to other keys is a miss too */
+	if (!kls->matched && kls->cur_rows != NIL)
+	{
+		kls->misses++;
+		kls->cur_rows = NIL;
+	}
+
+	return ExecClearTuple(ss->ss_ScanTupleSlot);
 }
 
 static bool
@@ -1524,15 +1617,15 @@ kl_exec(CustomScanState *node)
 }
 
 /*
- * The table depends on nothing that can change during the query, so a rescan
- * only starts a new lookup.
+ * The source depends on no parameter, so the table stays valid for the whole
+ * query; a rescan only starts a new lookup.
  */
 static void
 kl_rescan(CustomScanState *node)
 {
 	KeyedLookupState *kls = (KeyedLookupState *) node;
 
-	kls->phase = KL_PHASE_START;
+	kls->looked_up = false;
 	ExecScanReScan(&node->ss);
 }
 
@@ -1541,11 +1634,7 @@ kl_end(CustomScanState *node)
 {
 	KeyedLookupState *kls = (KeyedLookupState *) node;
 
-	kl_forget_pending(kls);
-	if (kls->source)
-		ExecEndNode(kls->source);
-	if (kls->missplan)
-		ExecEndNode(kls->missplan);
+	ExecEndNode(kls->source);
 	MemoryContextDelete(kls->tablecxt);
 }
 
@@ -1558,9 +1647,7 @@ kl_explain(CustomScanState *node, List *ancestors, ExplainState *es)
 	bool		useprefix;
 	StringInfoData buf;
 	ListCell   *lc;
-
-	/* Make sure EXPLAIN shows the source plan */
-	kl_init_source(kls);
+	int			i = 0;
 
 	useprefix = es->verbose || list_length(es->rtable) > 1;
 	context = set_deparse_context_plan(es->deparse_cxt, (Plan *) cscan,
@@ -1568,17 +1655,19 @@ kl_explain(CustomScanState *node, List *ancestors, ExplainState *es)
 	initStringInfo(&buf);
 	foreach(lc, cscan->custom_exprs)
 	{
+		TargetEntry *tle;
+
+		tle = (TargetEntry *) list_nth(cscan->custom_scan_tlist,
+									   kls->keycols[i++] - 1);
 		if (buf.len > 0)
 			appendStringInfoString(&buf, ", ");
-		appendStringInfoString(&buf,
-							   deparse_expression((Node *) lfirst(lc), context,
-												  useprefix, false));
+		appendStringInfo(&buf, "%s = %s",
+						 deparse_expression((Node *) tle->expr, context,
+											useprefix, false),
+						 deparse_expression((Node *) lfirst(lc), context,
+											useprefix, false));
 	}
 	ExplainPropertyText("Lookup Key", buf.data, es);
-	ExplainPropertyText("Miss Result",
-						list_length(cscan->custom_plans) > 1 ?
-						"evaluate subplan once" : "empty",
-						es);
 
 	if (es->analyze && kls->built)
 	{
@@ -1603,8 +1692,8 @@ void
 keyed_lookup_init(void)
 {
 	DefineCustomBoolVariable(EXTENSION_NAME ".force_keyed_lookup",
-							 "Replace every eligible correlated SubPlan with a KeyedLookup",
-							 "The subquery is decorrelated, executed once and hashed by its correlation keys. No costing is done; meant for testing.",
+							 "Serve every eligible correlated SubPlan from a KeyedLookup",
+							 "The scan/join part of the subquery is executed once and hashed by its correlation keys. No costing is done; meant for testing.",
 							 &force_keyed_lookup,
 							 false,
 							 PGC_SUSET,
@@ -1617,7 +1706,4 @@ keyed_lookup_init(void)
 
 	prev_planner_hook = planner_hook;
 	planner_hook = kl_planner;
-
-	prev_ExecutorStart_hook = ExecutorStart_hook;
-	ExecutorStart_hook = kl_ExecutorStart;
 }
