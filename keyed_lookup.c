@@ -208,6 +208,7 @@ typedef struct KeyedLookupState
 	 */
 	uint32		evict_mask;
 	int			evict_bits;
+	bool		evict_all;		/* all 32 bits taken: hash 0 is evicted too */
 	bool		use_fallback;	/* this lookup is served by the fallback */
 
 	MemoryContext tablecxt;
@@ -1613,6 +1614,13 @@ kl_begin(CustomScanState *node, EState *estate, int eflags)
 										   ALLOCSET_DEFAULT_SIZES);
 }
 
+/* Is the key with this hash evicted to the fallback? */
+static inline bool
+kl_evicted(KeyedLookupState *kls, uint32 hash)
+{
+	return kls->evict_all || (hash & kls->evict_mask) != 0;
+}
+
 /* Memory a stored row takes, as the allocator sees it */
 static Size
 kl_row_space(KeyedLookupState *kls, KLRow *row)
@@ -1644,13 +1652,20 @@ kl_evict_half(KeyedLookupState *kls)
 	kls->evict_bits++;
 	kls->evict_mask |= bit;
 
+	/*
+	 * With every bit in the mask, the keys with hash 0 would still pass the
+	 * mask test. Evict them as well: the table is then empty.
+	 */
+	if (kls->evict_bits == 32)
+		kls->evict_all = true;
+
 	hash_seq_init(&status, kls->table);
 	while ((bucket = (KLBucket *) hash_seq_search(&status)) != NULL)
 	{
 		ListCell   *lc;
 		int			i;
 
-		if ((bucket->hash & bit) == 0)
+		if (!kls->evict_all && (bucket->hash & bit) == 0)
 			continue;
 
 		foreach(lc, bucket->rows)
@@ -1732,7 +1747,7 @@ kl_build(KeyedLookupState *kls)
 			continue;
 
 		/* Keys of the evicted part of the hash space go to the fallback */
-		if ((hash & kls->evict_mask) != 0)
+		if (kl_evicted(kls, hash))
 		{
 			kls->rows_skipped += 1;
 			continue;
@@ -1811,7 +1826,7 @@ kl_start_lookup(KeyedLookupState *kls)
 	 * A key of the evicted hash space goes to the fallback. Any other key
 	 * has all its rows in the table, so no bucket means no rows.
 	 */
-	if ((hash & kls->evict_mask) != 0)
+	if (kl_evicted(kls, hash))
 	{
 		kls->use_fallback = true;
 		kls->fallback_calls++;
@@ -1969,7 +1984,7 @@ kl_explain(CustomScanState *node, List *ancestors, ExplainState *es)
 		ExplainPropertyInteger("Misses", NULL, (int64) kls->misses, es);
 		if (kls->evict_bits > 0)
 		{
-			char	   *kept = kls->evict_bits < 32 ?
+			char	   *kept = !kls->evict_all ?
 				psprintf("1/%u", (uint32) 1 << kls->evict_bits) :
 				pstrdup("none");
 
