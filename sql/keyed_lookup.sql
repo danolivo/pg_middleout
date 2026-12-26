@@ -199,6 +199,18 @@ SELECT p.id, (SELECT count(*) FROM kl_comments c
                 AND c.id IN (SELECT id FROM kl_posts WHERE score = 1)) AS n
 FROM kl_posts p ORDER BY p.id;
 
+-- A min/max aggregate in a FROM subquery: create_plan() adds InitPlans with
+-- later plan_ids
+CREATE INDEX kl_comments_id ON kl_comments (id);
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT x.m FROM (SELECT min(id) AS m FROM kl_comments) x
+              WHERE x.m = p.id)
+FROM kl_posts p;
+SELECT p.id, (SELECT x.m FROM (SELECT min(id) AS m FROM kl_comments) x
+              WHERE x.m = p.id) AS m
+FROM kl_posts p WHERE p.id < 3 ORDER BY p.id;
+DROP INDEX kl_comments_id;
+
 -- Correlation by inequality
 EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid < p.id)

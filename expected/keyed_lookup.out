@@ -645,6 +645,36 @@ FROM kl_posts p ORDER BY p.id;
     | 0
 (13 rows)
 
+-- A min/max aggregate in a FROM subquery: create_plan() adds InitPlans with
+-- later plan_ids
+CREATE INDEX kl_comments_id ON kl_comments (id);
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT x.m FROM (SELECT min(id) AS m FROM kl_comments) x
+              WHERE x.m = p.id)
+FROM kl_posts p;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Seq Scan on kl_posts p
+   SubPlan expr_1
+     ->  Result
+           Replaces: MinMaxAggregate
+           One-Time Filter: ((InitPlan minmax_1).col1 = p.id)
+           InitPlan minmax_1
+             ->  Limit
+                   ->  Index Only Scan using kl_comments_id on kl_comments
+                         Index Cond: (id IS NOT NULL)
+(9 rows)
+
+SELECT p.id, (SELECT x.m FROM (SELECT min(id) AS m FROM kl_comments) x
+              WHERE x.m = p.id) AS m
+FROM kl_posts p WHERE p.id < 3 ORDER BY p.id;
+ id | m 
+----+---
+  1 | 1
+  2 |  
+(2 rows)
+
+DROP INDEX kl_comments_id;
 -- Correlation by inequality
 EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid < p.id)
