@@ -231,6 +231,41 @@ WHERE p.score = (SELECT max(q.score) FROM kl_posts q
                                WHERE c.postid = q.id AND c.id = p.id));
 
 --
+-- Memory limit: once the table is full, half of the hash space after another
+-- is evicted, and the keys there are served by the per-key fallback. The
+-- numbers depend on the platform's allocator, so only check that the
+-- fallback was used and that the results don't change.
+--
+CREATE TABLE kl_big (k int, v text);
+INSERT INTO kl_big SELECT g % 300, repeat('x', 50) FROM generate_series(1, 6000) g;
+ANALYZE kl_big;
+CREATE FUNCTION kl_fallback_calls(query text) RETURNS bigint
+LANGUAGE plpgsql AS $$
+DECLARE
+  plan json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) '
+          || query INTO plan;
+  RETURN (SELECT coalesce(max((m[1])::bigint), 0)
+          FROM regexp_matches(plan::text, '"Fallback Calls": ([0-9]+)', 'g') m);
+END;
+$$;
+SET pg_middleout.keyed_lookup_mem_limit = '64kB';
+SELECT kl_fallback_calls('SELECT g, (SELECT count(*) FROM kl_big b WHERE b.k = g)
+                          FROM generate_series(1, 300) g') > 0 AS used_fallback;
+SELECT sum(n), count(*) FILTER (WHERE n = 0)
+FROM (SELECT g, (SELECT count(*) FROM kl_big b WHERE b.k = g) AS n
+      FROM generate_series(1, 300) g) s;
+RESET pg_middleout.keyed_lookup_mem_limit;
+SELECT kl_fallback_calls('SELECT g, (SELECT count(*) FROM kl_big b WHERE b.k = g)
+                          FROM generate_series(1, 300) g') AS fallback_calls;
+SELECT sum(n), count(*) FILTER (WHERE n = 0)
+FROM (SELECT g, (SELECT count(*) FROM kl_big b WHERE b.k = g) AS n
+      FROM generate_series(1, 300) g) s;
+DROP FUNCTION kl_fallback_calls(text);
+DROP TABLE kl_big;
+
+--
 -- With Memoize enabled, it goes first: KeyedLookup takes the SubPlans that
 -- Memoize refuses. Repeated keys get Memoize, unique ones KeyedLookup.
 --

@@ -189,8 +189,24 @@ A subquery is eligible when:
   no grouping sets, set operations, `FOR UPDATE` or volatile functions.
 
 The hash table keeps the rows of the scan/join part, like the build side of
-a hash join, so it needs more memory than a table of finished results would,
-and the upper part is re-evaluated on every call. Unlike decorrelation in
+a hash join, and the upper part is re-evaluated on every call. The table is
+limited by `pg_middleout.keyed_lookup_mem_limit` (default `256MB`). When it
+gets full while being built, half of the hash space is evicted - the rows of
+the keys whose hash has the next bit set are freed and no longer accepted -
+and so on until it fits. The keys that stay keep all their rows. The evicted
+ones are served by a second child, a per-call plan of the scan/join part with
+the correlation clauses put back, which works like the original correlated
+plan (index scans included):
+
+```
+->  Custom Scan (KeyedLookup)
+      Lookup Key: kl_key1 = o.id
+      Kept Hash Space: 1/4          -- EXPLAIN ANALYZE, after an overflow
+      Fallback Calls: 2229
+      ->  Seq Scan on i                         -- once, hashed
+      ->  Bitmap Heap Scan on i i_1             -- per call, evicted keys
+            Recheck Cond: (k = o.id)
+``` Unlike decorrelation in
 DuckDB, which first collects the keys present on the outer side,
 `KeyedLookup` hashes the rows of all keys. Choosing between a plain
 `SubPlan`, `Memoize` and `KeyedLookup` by cost is the next step.

@@ -76,6 +76,8 @@
 
 #include "postgres.h"
 
+#include <limits.h>
+
 #include "access/htup_details.h"
 #include "catalog/pg_type.h"
 #include "commands/explain.h"
@@ -116,6 +118,7 @@
 #define KL_SOURCE_RTI		1
 
 static bool force_keyed_lookup = false;
+static int	keyed_lookup_mem_limit = 256 * 1024;	/* kB */
 
 static planner_hook_type prev_planner_hook = NULL;
 
@@ -194,6 +197,18 @@ typedef struct KeyedLookupState
 
 	List	   *param_exprs;	/* ExprStates computing the parameters */
 	PlanState  *source;
+	PlanState  *fallback;		/* rows of s for one key, per call */
+	Size		mem_limit;
+	Size		mem_used;		/* what the stored rows take */
+
+	/*
+	 * Keys whose hash has a nonzero bit under evict_mask were evicted to
+	 * stay under mem_limit; the fallback serves them. Each overflow evicts
+	 * another half of the hash space.
+	 */
+	uint32		evict_mask;
+	int			evict_bits;
+	bool		use_fallback;	/* this lookup is served by the fallback */
 
 	MemoryContext tablecxt;
 	MemoryContext buildcxt;		/* reset for every source row */
@@ -208,6 +223,8 @@ typedef struct KeyedLookupState
 
 	/* instrumentation */
 	double		rows_stored;
+	double		rows_skipped;
+	uint64		fallback_calls;
 	uint64		hits;
 	uint64		misses;
 } KeyedLookupState;
@@ -938,10 +955,11 @@ kl_flatten_group_rte(Query *query)
  */
 static Query *
 kl_rewrite_query(Query *query, KLShape *shape, PlannerInfo *subroot,
-				 SubPlan *splan)
+				 SubPlan *splan, Query **fallback)
 {
 	KLRewriteContext context = {0};
 	Query	   *s;
+	List	   *fallback_quals = NIL;
 	Query	   *top;
 	RangeTblEntry *rte;
 	RangeTblRef *rtr;
@@ -1049,6 +1067,17 @@ kl_rewrite_query(Query *query, KLShape *shape, PlannerInfo *subroot,
 			return NULL;
 		kl_collect_params_walker(outer, &context.used_params);
 
+		/* The same clause inside s, for the per-key fallback */
+		{
+			OpExpr	   *fclause = (OpExpr *) copyObject(clause);
+			Node	   *finner = (Node *) copyObject(key->inner);
+			Node	   *fouter = copyObject(outer);
+
+			fclause->args = key->inner_is_left ?
+				list_make2(finner, fouter) : list_make2(fouter, finner);
+			fallback_quals = lappend(fallback_quals, fclause);
+		}
+
 		inner = (Node *) makeVar(KL_SOURCE_RTI, ncolumns + (++i),
 								 exprType((Node *) key->inner),
 								 exprTypmod((Node *) key->inner),
@@ -1057,6 +1086,16 @@ kl_rewrite_query(Query *query, KLShape *shape, PlannerInfo *subroot,
 			list_make2(inner, outer) : list_make2(outer, inner);
 		quals = lappend(quals, clause);
 	}
+
+	/*
+	 * The fallback is s with the correlation clauses put back: the rows of s
+	 * for one key, computed the way the original plan computes them.
+	 */
+	*fallback = copyObject(s);
+	(*fallback)->limitOffset = NULL;
+	(*fallback)->jointree->quals = (Node *)
+		make_ands_explicit(list_concat(make_ands_implicit((Expr *) (*fallback)->jointree->quals),
+									   fallback_quals));
 
 	top = makeNode(Query);
 	top->commandType = CMD_SELECT;
@@ -1160,6 +1199,102 @@ kl_find_source_scan(Plan **planp)
 	return kl_find_source_scan(&plan->righttree);
 }
 
+/*
+ * Plan the fallback query as a new subquery RTE of 'root' and return a
+ * SubqueryScan over its plan, or NULL if something is off. The query
+ * references the SubPlan's parameters as Params; 'params' are their IDs.
+ */
+static SubqueryScan *
+kl_plan_fallback(PlannerInfo *root, Query *query, Bitmapset *params,
+				 List *source_tlist)
+{
+	PlannerGlobal *glob = root->glob;
+	Index		rti = list_length(root->parse->rtable) + 1;
+	int			nsubplans = list_length(glob->subplans);
+	RangeTblEntry *rte;
+	RelOptInfo *rel;
+	RelOptInfo *final_rel;
+	List	   *colnames = NIL;
+	List	   *tlist = NIL;
+	Plan	   *plan;
+	SubqueryScan *scan;
+	ListCell   *lc;
+	ListCell   *lc2;
+
+	if (rti != root->simple_rel_array_size)
+		return NULL;
+
+	foreach(lc, query->targetList)
+	{
+		TargetEntry *tle = (TargetEntry *) lfirst(lc);
+
+		colnames = lappend(colnames, makeString(pstrdup(tle->resname)));
+	}
+
+	rte = makeNode(RangeTblEntry);
+	rte->rtekind = RTE_SUBQUERY;
+	rte->subquery = copyObject(query);
+	rte->alias = makeAlias("keyed_lookup_fallback", NIL);
+	rte->eref = makeAlias("keyed_lookup_fallback", colnames);
+	rte->lateral = false;
+	rte->inh = false;
+	rte->inFromCl = false;
+
+	root->parse->rtable = lappend(root->parse->rtable, rte);
+	expand_planner_arrays(root, 1);
+	root->simple_rte_array[rti] = rte;
+	rel = build_simple_rel(root, rti, NULL);
+
+#if PG_VERSION_NUM >= 190000
+	rel->subroot = subquery_planner(glob, query,
+									choose_plan_name(glob, "keyed_lookup_fallback",
+													 false),
+									root, NULL, false, 0.0, NULL);
+#else
+	rel->subroot = subquery_planner(glob, query, root, false, 0.0, NULL);
+#endif
+	if (root->plan_params != NIL || list_length(glob->subplans) != nsubplans)
+		return NULL;
+
+	/* As for the rewritten query: the parameters come from the parent */
+	rel->subroot->outer_params = bms_union(rel->subroot->outer_params, params);
+
+	final_rel = fetch_upper_rel(rel->subroot, UPPERREL_FINAL, NULL);
+	plan = create_plan(rel->subroot, final_rel->cheapest_total_path);
+	if (list_length(glob->subplans) != nsubplans)
+		return NULL;
+
+	/* Its rows must look like the rows of s */
+	if (list_length(plan->targetlist) != list_length(source_tlist))
+		return NULL;
+	forboth(lc, plan->targetlist, lc2, source_tlist)
+	{
+		TargetEntry *tle = (TargetEntry *) lfirst(lc);
+
+		if (exprType((Node *) tle->expr) !=
+			exprType((Node *) ((TargetEntry *) lfirst(lc2))->expr))
+			return NULL;
+		tlist = lappend(tlist,
+						makeTargetEntry((Expr *) makeVarFromTargetEntry(rti, tle),
+										tle->resno,
+										tle->resname ? pstrdup(tle->resname) : NULL,
+										false));
+	}
+
+	scan = makeNode(SubqueryScan);
+	scan->scan.plan.targetlist = tlist;
+	scan->scan.scanrelid = rti;
+	scan->subplan = plan;
+	scan->scanstatus = SUBQUERY_SCAN_UNKNOWN;
+	scan->scan.plan.startup_cost = plan->startup_cost;
+	scan->scan.plan.total_cost = plan->total_cost;
+	scan->scan.plan.plan_rows = plan->plan_rows;
+	scan->scan.plan.plan_width = plan->plan_width;
+	scan->scan.plan.parallel_safe = plan->parallel_safe;
+
+	return scan;
+}
+
 bool
 keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan)
 {
@@ -1170,6 +1305,9 @@ keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan)
 	Plan	   *orig_plan;
 	Query	   *query;
 	KLShape		shape;
+	Query	   *fallback_query;
+	SubqueryScan *fallback;
+	Bitmapset  *parParams = NULL;
 	RelOptInfo *final_rel;
 	Path	   *best_path;
 	Plan	   *plan;
@@ -1207,7 +1345,7 @@ keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan)
 	if (!kl_analyze_query(query, &shape))
 		return false;
 
-	query = kl_rewrite_query(query, &shape, subroot, splan);
+	query = kl_rewrite_query(query, &shape, subroot, splan, &fallback_query);
 	if (query == NULL)
 		return false;
 
@@ -1304,6 +1442,17 @@ keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan)
 	if (keycols == NIL)
 		return false;
 
+	/*
+	 * Plan the per-key fallback, used for the keys whose rows didn't fit
+	 * under the memory limit.
+	 */
+	foreach(lc, splan->parParam)
+		parParams = bms_add_member(parParams, lfirst_int(lc));
+	fallback = kl_plan_fallback(newroot, fallback_query, parParams,
+								scan->subplan->targetlist);
+	if (fallback == NULL)
+		return false;
+
 	/* The scan tuple is the whole row of s */
 	foreach(lc, scan->subplan->targetlist)
 	{
@@ -1326,7 +1475,7 @@ keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan)
 	cscan->scan.plan.targetlist = scan->scan.plan.targetlist;
 	cscan->scan.plan.qual = other_quals;
 	cscan->custom_scan_tlist = scan_tlist;
-	cscan->custom_plans = list_make1(scan);
+	cscan->custom_plans = list_make2(scan, fallback);
 	cscan->custom_exprs = params;
 	cscan->custom_private = list_make4(keycols, opnos, collations,
 									   inner_is_left);
@@ -1439,7 +1588,10 @@ kl_begin(CustomScanState *node, EState *estate, int eflags)
 
 	kls->source = ExecInitNode((Plan *) linitial(cscan->custom_plans), estate,
 							   eflags & ~(EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK));
-	node->custom_ps = list_make1(kls->source);
+	kls->fallback = ExecInitNode((Plan *) lsecond(cscan->custom_plans), estate,
+								 eflags & ~(EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK));
+	node->custom_ps = list_make2(kls->source, kls->fallback);
+	kls->mem_limit = (Size) keyed_lookup_mem_limit * 1024;
 
 	kls->param_exprs = ExecInitExprList(cscan->custom_exprs, &node->ss.ps);
 	kls->tablecxt = AllocSetContextCreate(CurrentMemoryContext,
@@ -1459,6 +1611,67 @@ kl_begin(CustomScanState *node, EState *estate, int eflags)
 	kls->lookupcxt = AllocSetContextCreate(CurrentMemoryContext,
 										   "KeyedLookup lookup",
 										   ALLOCSET_DEFAULT_SIZES);
+}
+
+/* Memory a stored row takes, as the allocator sees it */
+static Size
+kl_row_space(KeyedLookupState *kls, KLRow *row)
+{
+	Size		space = GetMemoryChunkSpace(row) +
+		GetMemoryChunkSpace(row->tuple) + sizeof(ListCell);
+	int			i;
+
+	for (i = 0; i < kls->nkeys; i++)
+	{
+		if (!kls->keybyval[i])
+			space += GetMemoryChunkSpace(DatumGetPointer(row->keys[i]));
+	}
+	return space;
+}
+
+/*
+ * Evict another half of the hash space: free the rows of the keys whose hash
+ * has the next bit set and stop accepting them. The keys that stay keep all
+ * their rows, so the table remains exact for them.
+ */
+static void
+kl_evict_half(KeyedLookupState *kls)
+{
+	HASH_SEQ_STATUS status;
+	KLBucket   *bucket;
+	uint32		bit = (uint32) 1 << kls->evict_bits;
+
+	kls->evict_bits++;
+	kls->evict_mask |= bit;
+
+	hash_seq_init(&status, kls->table);
+	while ((bucket = (KLBucket *) hash_seq_search(&status)) != NULL)
+	{
+		ListCell   *lc;
+		int			i;
+
+		if ((bucket->hash & bit) == 0)
+			continue;
+
+		foreach(lc, bucket->rows)
+		{
+			KLRow	   *row = (KLRow *) lfirst(lc);
+
+			kls->mem_used -= kl_row_space(kls, row);
+			kls->rows_stored -= 1;
+			kls->rows_skipped += 1;
+			pfree(row->tuple);
+			for (i = 0; i < kls->nkeys; i++)
+			{
+				if (!kls->keybyval[i])
+					pfree(DatumGetPointer(row->keys[i]));
+			}
+			pfree(row);
+		}
+		list_free(bucket->rows);
+		kls->mem_used -= sizeof(KLBucket);
+		hash_search(kls->table, &bucket->hash, HASH_REMOVE, NULL);
+	}
 }
 
 /* Run the source plan to completion and hash its rows */
@@ -1518,6 +1731,13 @@ kl_build(KeyedLookupState *kls)
 		if (has_null)
 			continue;
 
+		/* Keys of the evicted part of the hash space go to the fallback */
+		if ((hash & kls->evict_mask) != 0)
+		{
+			kls->rows_skipped += 1;
+			continue;
+		}
+
 		oldcxt = MemoryContextSwitchTo(kls->tablecxt);
 
 		row = palloc(offsetof(KLRow, keys) + kls->nkeys * sizeof(Datum));
@@ -1528,11 +1748,18 @@ kl_build(KeyedLookupState *kls)
 
 		bucket = (KLBucket *) hash_search(kls->table, &hash, HASH_ENTER, &found);
 		if (!found)
+		{
 			bucket->rows = NIL;
+			kls->mem_used += sizeof(KLBucket);
+		}
 		bucket->rows = lappend(bucket->rows, row);
 
 		MemoryContextSwitchTo(oldcxt);
 		kls->rows_stored += 1;
+		kls->mem_used += kl_row_space(kls, row);
+
+		while (kls->mem_used > kls->mem_limit && kls->evict_bits < 32)
+			kl_evict_half(kls);
 	}
 
 	kls->built = true;
@@ -1553,6 +1780,7 @@ kl_start_lookup(KeyedLookupState *kls)
 	kls->cur_idx = 0;
 	kls->matched = false;
 	kls->looked_up = true;
+	kls->use_fallback = false;
 
 	/* The previous lookup is over; its key values can go */
 	MemoryContextReset(kls->lookupcxt);
@@ -1578,6 +1806,18 @@ kl_start_lookup(KeyedLookupState *kls)
 	}
 
 	MemoryContextSwitchTo(oldcxt);
+
+	/*
+	 * A key of the evicted hash space goes to the fallback. Any other key
+	 * has all its rows in the table, so no bucket means no rows.
+	 */
+	if ((hash & kls->evict_mask) != 0)
+	{
+		kls->use_fallback = true;
+		kls->fallback_calls++;
+		ExecReScan(kls->fallback);
+		return;
+	}
 
 	bucket = (KLBucket *) hash_search(kls->table, &hash, HASH_FIND, NULL);
 	if (bucket != NULL)
@@ -1613,6 +1853,15 @@ kl_access(ScanState *ss)
 		kl_build(kls);
 	if (!kls->looked_up)
 		kl_start_lookup(kls);
+
+	if (kls->use_fallback)
+	{
+		TupleTableSlot *slot = ExecProcNode(kls->fallback);
+
+		if (TupIsNull(slot))
+			return ExecClearTuple(ss->ss_ScanTupleSlot);
+		return ExecCopySlot(ss->ss_ScanTupleSlot, slot);
+	}
 
 	while (kls->cur_idx < list_length(kls->cur_rows))
 	{
@@ -1664,6 +1913,9 @@ kl_rescan(CustomScanState *node)
 	KeyedLookupState *kls = (KeyedLookupState *) node;
 
 	kls->looked_up = false;
+	/* The fallback reads the parameters; tell it they changed */
+	if (node->ss.ps.chgParam != NULL)
+		UpdateChangedParamSet(kls->fallback, node->ss.ps.chgParam);
 	ExecScanReScan(&node->ss);
 }
 
@@ -1673,6 +1925,7 @@ kl_end(CustomScanState *node)
 	KeyedLookupState *kls = (KeyedLookupState *) node;
 
 	ExecEndNode(kls->source);
+	ExecEndNode(kls->fallback);
 	MemoryContextDelete(kls->tablecxt);
 	MemoryContextDelete(kls->buildcxt);
 	MemoryContextDelete(kls->lookupcxt);
@@ -1714,6 +1967,17 @@ kl_explain(CustomScanState *node, List *ancestors, ExplainState *es)
 		ExplainPropertyFloat("Stored Rows", NULL, kls->rows_stored, 0, es);
 		ExplainPropertyInteger("Hits", NULL, (int64) kls->hits, es);
 		ExplainPropertyInteger("Misses", NULL, (int64) kls->misses, es);
+		if (kls->evict_bits > 0)
+		{
+			char	   *kept = kls->evict_bits < 32 ?
+				psprintf("1/%u", (uint32) 1 << kls->evict_bits) :
+				pstrdup("none");
+
+			ExplainPropertyText("Kept Hash Space", kept, es);
+			ExplainPropertyFloat("Evicted Rows", NULL, kls->rows_skipped, 0, es);
+			ExplainPropertyInteger("Fallback Calls", NULL,
+								   (int64) kls->fallback_calls, es);
+		}
 		/* Memory depends on the platform; keep it out of COSTS OFF output */
 		if (es->costs)
 			ExplainPropertyInteger("Memory Usage", "kB",
@@ -1741,6 +2005,19 @@ keyed_lookup_init(void)
 							 NULL,
 							 NULL,
 							 NULL);
+
+	DefineCustomIntVariable(EXTENSION_NAME ".keyed_lookup_mem_limit",
+							"Memory a KeyedLookup hash table may use",
+							"Once the table is full, keys whose rows didn't all fit are served by a per-call scan instead.",
+							&keyed_lookup_mem_limit,
+							256 * 1024,
+							64,
+							MAX_KILOBYTES,
+							PGC_USERSET,
+							GUC_UNIT_KB,
+							NULL,
+							NULL,
+							NULL);
 
 	RegisterCustomScanMethods(&kl_scan_methods);
 
