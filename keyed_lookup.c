@@ -1322,10 +1322,16 @@ kl_forget_attempt(PlannerGlobal *glob, int nsubplans, PlannerInfo *parent_root,
 		parent_root->plan_params = saved_plan_params;
 }
 
-static bool kl_try_subplan(PlannerInfo *root, SubPlan *splan);
+static bool kl_try_subplan(PlannerInfo *root, SubPlan *splan,
+						   Cost *startup_cost, Cost *per_call_cost);
 
+/*
+ * Serve the SubPlan from a KeyedLookup. On success, *startup_cost and
+ * *per_call_cost are the costs of the SubPlan with the new plan.
+ */
 bool
-keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan)
+keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan,
+					 Cost *startup_cost, Cost *per_call_cost)
 {
 	PlannerGlobal *glob = root->glob;
 	int			nsubplans = list_length(glob->subplans);
@@ -1336,7 +1342,7 @@ keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan)
 											splan->plan_id - 1))->parent_root;
 	saved_plan_params = parent_root != NULL ? parent_root->plan_params : NIL;
 
-	if (kl_try_subplan(root, splan))
+	if (kl_try_subplan(root, splan, startup_cost, per_call_cost))
 		return true;
 
 	kl_forget_attempt(glob, nsubplans, parent_root, saved_plan_params);
@@ -1344,7 +1350,8 @@ keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan)
 }
 
 static bool
-kl_try_subplan(PlannerInfo *root, SubPlan *splan)
+kl_try_subplan(PlannerInfo *root, SubPlan *splan,
+			   Cost *startup_cost, Cost *per_call_cost)
 {
 	PlannerGlobal *glob = root->glob;
 	PlannerInfo *subroot;
@@ -1371,6 +1378,16 @@ kl_try_subplan(PlannerInfo *root, SubPlan *splan)
 	List	   *scan_tlist = NIL;
 	int			nsubplans;
 	double		tuple_fraction;
+	Cost		top_startup;
+	Cost		top_total;
+	Cost		scan_startup;
+	Cost		scan_total;
+	Cost		build_cost;
+	Cost		lookup_startup;
+	Cost		lookup_total;
+	Cost		run_startup;
+	Cost		run_total;
+	QualCost	qual_cost;
 	ListCell   *lc;
 
 	if (!keyed_lookup_enabled() || keyed_lookup_done(splan))
@@ -1468,6 +1485,15 @@ kl_try_subplan(PlannerInfo *root, SubPlan *splan)
 		return false;
 	scan = (SubqueryScan *) *scanp;
 
+	/*
+	 * The plan's costs describe one execution over all rows of s. Keep them
+	 * to work out what a call costs once the scan is a lookup.
+	 */
+	top_startup = plan->startup_cost;
+	top_total = plan->total_cost;
+	scan_startup = scan->scan.plan.startup_cost;
+	scan_total = scan->scan.plan.total_cost;
+
 	foreach(lc, scan->scan.plan.qual)
 	{
 		Node	   *clause = (Node *) lfirst(lc);
@@ -1530,10 +1556,21 @@ kl_try_subplan(PlannerInfo *root, SubPlan *splan)
 	cscan->methods = &kl_scan_methods;
 	cscan->flags = 0;
 
-	cscan->scan.plan.startup_cost = scan->subplan->total_cost;
-	cscan->scan.plan.total_cost = cscan->scan.plan.startup_cost +
-		scan->scan.plan.plan_rows *
-		(cpu_tuple_cost + cpu_operator_cost * list_length(keycols));
+	/*
+	 * Costs. The node shows the build as its startup cost, like a Hash node,
+	 * and a lookup as its run cost: the rows of one key, its share of the
+	 * scan's row estimate, since the parameter filter is part of it.
+	 */
+	build_cost = scan->subplan->total_cost +
+		scan->subplan->plan_rows * cpu_operator_cost * list_length(keycols);
+	cost_qual_eval(&qual_cost, other_quals, root);
+	lookup_startup = cpu_operator_cost * list_length(keycols);
+	lookup_total = lookup_startup + scan->scan.plan.plan_rows *
+		(cpu_tuple_cost + cpu_operator_cost * list_length(keycols) +
+		 qual_cost.per_tuple);
+
+	cscan->scan.plan.startup_cost = build_cost;
+	cscan->scan.plan.total_cost = build_cost + lookup_total;
 	cscan->scan.plan.plan_rows = scan->scan.plan.plan_rows;
 	cscan->scan.plan.plan_width = scan->scan.plan.plan_width;
 	cscan->scan.plan.parallel_aware = false;
@@ -1562,8 +1599,26 @@ kl_try_subplan(PlannerInfo *root, SubPlan *splan)
 
 	kl_state->replaced = bms_add_member(kl_state->replaced, splan->plan_id);
 
-	elog(DEBUG1, "keyed lookup serves SubPlan %s (%d key(s))",
-		 splan->plan_name, list_length(keycols));
+	/*
+	 * One call runs the upper part over the rows of one key: the plan
+	 * without the scan of s and the parameter filter over all its rows, plus
+	 * the lookup. A node above that reads its whole input before returning a
+	 * row (Agg, Sort) has the scan's total cost in its startup cost; others
+	 * only its startup cost. The build runs once, on the first call.
+	 */
+	run_total = top_total - scan_total + lookup_total;
+	if (top_startup >= scan_total)
+		run_startup = top_startup - scan_total + lookup_total;
+	else
+		run_startup = top_startup - scan_startup + lookup_startup;
+	run_startup = Max(run_startup, 0.0);
+
+	subplan_costs(splan, plan, run_startup, run_total,
+				  startup_cost, per_call_cost);
+	*startup_cost += build_cost;
+
+	elog(DEBUG1, "keyed lookup serves SubPlan %s (%d key(s)), startup cost %.2f, cost per call %.4f",
+		 splan->plan_name, list_length(keycols), *startup_cost, *per_call_cost);
 
 	return true;
 }
