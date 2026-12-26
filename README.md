@@ -105,8 +105,24 @@ WHERE u.y < (SELECT avg(s.x) FROM sub s WHERE s.x = u.x);
   Skip the extension's own cost check and always insert the `Memoize` node for
   any eligible subplan. Intended mainly for debugging and testing.
 
-The feature also respects the core `enable_memoize` setting: turning that off
-disables this extension's behaviour too.
+- `pg_middleout.keyed_lookup` (`USERSET`, default `off`)
+  Let a correlated subplan be served by a `KeyedLookup` when it is estimated to
+  be much cheaper than the plain subplan and than `Memoize`; see
+  [Choosing the strategy](#choosing-the-strategy).
+
+- `pg_middleout.keyed_lookup_margin` (`USERSET`, default `10`, hidden)
+  How many times cheaper a `KeyedLookup` must be estimated to be chosen.
+  Meant for tuning.
+
+- `pg_middleout.force_keyed_lookup` (`SUSET`, default `off`)
+  Apply `KeyedLookup` to every eligible subplan `Memoize` didn't take, without
+  costing. Intended for testing.
+
+- `pg_middleout.keyed_lookup_mem_limit` (`USERSET`, default `256MB`)
+  Memory a `KeyedLookup` hash table may use.
+
+`Memoize` also respects the core `enable_memoize` setting: turning that off
+disables this extension's memoization too.
 
 ## What is (not) memoized
 
@@ -169,12 +185,52 @@ float overflow in `sum`) are never evaluated for them. Only the remaining
 build side of a hash join; SQL doesn't fix the evaluation order of `WHERE`
 clauses anyway.
 
-So far the node has no costing of its own: when
-`pg_middleout.force_keyed_lookup` (`SUSET`, default `off`) is on, it is
-applied to every eligible `SubPlan` that `Memoize` didn't take. `Memoize`,
-costed or forced, goes first; with `pg_middleout.memoize_subplan = off`,
-`KeyedLookup` takes every eligible `SubPlan`, which is how the tests run it.
-Repeated keys thus go to `Memoize` and unique ones to `KeyedLookup`.
+### Choosing the strategy
+
+With `pg_middleout.keyed_lookup` on, every eligible `SubPlan` is costed three
+ways over the number of calls estimated for its position: as it is, with
+`Memoize`, and with `KeyedLookup`. For `KeyedLookup` the rewritten query is
+planned, and the cost of the `SubPlan` is split as for a hashed one: the
+build - one execution of the scan/join part, hashing and storing its rows -
+is paid once, and every call pays the lookup and the upper part over the rows
+of one key. If the table is expected not to fit under
+`keyed_lookup_mem_limit`, the share of the calls that would go to the
+fallback is charged as plain calls.
+
+`KeyedLookup` is chosen only when it is estimated to be cheaper than both
+other strategies by `pg_middleout.keyed_lookup_margin` times (10 by default).
+The margin keeps the choice to the cases where it wins by far - typically no
+usable index, so that every call of the correlated plan scans the inner
+relation again - and away from those where the estimate itself can be off by
+a few times, such as an index probe on data cached in memory. Otherwise
+`Memoize` and the plain `SubPlan` compete as before.
+
+```sql
+SET pg_middleout.keyed_lookup = on;
+EXPLAIN (COSTS OFF)
+SELECT o.id, (SELECT sum(i.v) FROM inner_tbl i WHERE i.k = o.k) FROM outer_tbl o;
+--  Seq Scan on outer_tbl o
+--    SubPlan expr_1
+--      ->  Aggregate
+--            ->  Custom Scan (KeyedLookup)       -- no index on inner_tbl.k
+--                  Lookup Key: kl_key1 = o.k
+--                  ->  Seq Scan on inner_tbl i
+--                  ->  Seq Scan on inner_tbl i_1
+--                        Filter: (k = o.k)
+```
+
+A forced `Memoize` is not compared with anything. `KeyedLookup` is not
+considered for a `SubPlan` below a Gather, where every process would build a
+table of its own (core doesn't put correlated `SubPlan`s there as of
+PostgreSQL 19); the build itself may use a parallel plan.
+
+When `pg_middleout.force_keyed_lookup` (`SUSET`, default `off`) is on, the
+order is fixed instead and there is no costing: `Memoize`, costed or forced,
+goes first, and `KeyedLookup` takes every eligible `SubPlan` that `Memoize`
+didn't take. With `pg_middleout.memoize_subplan = off`, `KeyedLookup` takes
+every eligible `SubPlan`, which is how the tests of the node itself run it.
+
+### Eligibility and memory
 
 A subquery is eligible when:
 
@@ -206,7 +262,7 @@ plan (index scans included):
       ->  Seq Scan on i                         -- once, hashed
       ->  Bitmap Heap Scan on i i_1             -- per call, evicted keys
             Recheck Cond: (k = o.id)
-``` Unlike decorrelation in
-DuckDB, which first collects the keys present on the outer side,
-`KeyedLookup` hashes the rows of all keys. Choosing between a plain
-`SubPlan`, `Memoize` and `KeyedLookup` by cost is the next step.
+```
+
+Unlike decorrelation in DuckDB, which first collects the keys present on the
+outer side, `KeyedLookup` hashes the rows of all keys.
