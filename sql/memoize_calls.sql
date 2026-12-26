@@ -48,6 +48,18 @@ EXPLAIN (COSTS OFF)
 SELECT count(*) FROM parts p
 WHERE p.kind < (SELECT count(*) FROM lines l WHERE l.pid = p.id);
 
+-- A SubPlan in the argument of an aggregate runs once per input row of the
+-- Aggregate, not once per row it emits: 30000 lines over 1000 parts, memoize.
+EXPLAIN (COSTS OFF)
+SELECT sum((SELECT p.kind FROM parts p WHERE p.id = l.pid)) FROM lines l;
+SELECT sum((SELECT p.kind FROM parts p WHERE p.id = l.pid)) FROM lines l;
+
+-- The same below a Sort by the aggregate: the Sort emits ten rows, but the
+-- SubPlan still runs for each of the 30000 lines.
+EXPLAIN (COSTS OFF)
+SELECT l.pid % 10, sum((SELECT p.kind FROM parts p WHERE p.id = l.pid)) AS s
+FROM lines l GROUP BY 1 ORDER BY 2;
+
 -- Memoization must not change the result
 SELECT sum(l.qty) FROM parts p JOIN lines l ON l.pid = p.id
 WHERE p.kind = 1

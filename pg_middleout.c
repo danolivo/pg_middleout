@@ -96,6 +96,9 @@ static void upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
  *					paths is not processed twice.
  * memoize			whether Memoize may be inserted; the walk also runs when
  *					only KeyedLookup is enabled.
+ * agg_input_calls	how many times the arguments of an aggregate of the path
+ *					node being probed are evaluated: its input rows. 0 if the
+ *					node doesn't aggregate.
  */
 typedef struct PathWalkerCtx
 {
@@ -104,6 +107,7 @@ typedef struct PathWalkerCtx
 	double		loops;
 	List	   *visited_targets;
 	bool		memoize;
+	double		agg_input_calls;
 }			PathWalkerCtx;
 
 static bool subplan_hunter_path_walker(Node *node, void *context);
@@ -1098,6 +1102,25 @@ memoize_subplan_walker(Node *node, void *context)
 	}
 	else if (IsA(node, Query))
 		Assert(0);
+	else if (IsA(node, Aggref))
+	{
+		PathWalkerCtx *ctx = (PathWalkerCtx *) context;
+		double		saved_calls = ctx->calls;
+		bool		result;
+
+		/*
+		 * The arguments of an aggregate are evaluated by its Agg node, once
+		 * per input row. Above the Agg, the Aggref only stands for the
+		 * result: leave what is inside to the visit of the Agg node.
+		 */
+		if (ctx->agg_input_calls <= 0)
+			return false;
+
+		ctx->calls = ctx->agg_input_calls;
+		result = expression_tree_walker(node, memoize_subplan_walker, context);
+		ctx->calls = saved_calls;
+		return result;
+	}
 	else if (IsA(node, RestrictInfo))
 	{
 		RestrictInfo *rinfo = (RestrictInfo *) node;
@@ -1166,6 +1189,20 @@ probe_quals(PathWalkerCtx *ctx, List *quals, double rows, double max_input,
 }
 
 /*
+ * Probe only the arguments of the aggregates in an expression; see
+ * subplan_hunter_path_walker().
+ */
+static bool
+aggref_args_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Aggref))
+		return memoize_subplan_walker(node, context);
+	return expression_tree_walker(node, aggref_args_walker, context);
+}
+
+/*
  * subplan_hunter_path_walker
  *		Walk the chosen path tree and hand each node's SubPlan-bearing
  *		expressions to memoize_subplan_walker().
@@ -1188,6 +1225,20 @@ subplan_hunter_path_walker(Node *node, void *context)
 		return false;
 
 	/*
+	 * The arguments and FILTER of an aggregate are evaluated for every input
+	 * row of the node, not for every row it emits: a SubPlan in
+	 * sum((SELECT ...)) runs once per row below the Aggregate.
+	 */
+	ctx->agg_input_calls = 0.0;
+	if (IsA(pathnode, AggPath))
+		ctx->agg_input_calls =
+			clamp_row_est(((AggPath *) pathnode)->subpath->rows * ctx->loops);
+	else if (IsA(pathnode, GroupingSetsPath))
+		ctx->agg_input_calls =
+			clamp_row_est(((GroupingSetsPath *) pathnode)->subpath->rows *
+						  ctx->loops);
+
+	/*
 	 * Every path carries a pathtarget whose expressions may hold a SubPlan -
 	 * most notably a scalar subquery in the target list, which is attached to
 	 * a ProjectionPath sitting above joins. Probe it for any path type, in one
@@ -1205,6 +1256,14 @@ subplan_hunter_path_walker(Node *node, void *context)
 									   pathnode->pathtarget);
 		ctx->calls = clamp_row_est(pathnode->rows * ctx->loops);
 		memoize_subplan_walker((Node *) pathnode->pathtarget->exprs, context);
+	}
+	else if (pathnode->pathtarget != NULL && ctx->agg_input_calls > 0)
+	{
+		/*
+		 * An Agg node sharing its target with a node above: the visit there
+		 * skipped the arguments of the aggregates, which run here.
+		 */
+		aggref_args_walker((Node *) pathnode->pathtarget->exprs, context);
 	}
 
 	switch (nodeTag(pathnode))
@@ -1353,6 +1412,7 @@ upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
 	ctx.loops = 1.0;
 	ctx.visited_targets = NIL;
 	ctx.memoize = memoize;
+	ctx.agg_input_calls = 0.0;
 	subplan_hunter_path_walker((Node *) output_rel->cheapest_total_path,
 							   (void *) &ctx);
 }
