@@ -61,8 +61,12 @@
  * glob->subplans and glob->subroots, so setrefs, SS_finalize_plan and EXPLAIN
  * treat it as the plan the SubPlan always had.
  *
- * This version applies the node unconditionally, without any costing, when
- * pg_middleout.force_keyed_lookup is on. It is meant for testing.
+ * With pg_middleout.keyed_lookup on, the rewritten plan is built and costed
+ * for every eligible SubPlan, and it replaces the SubPlan's plan when it is
+ * estimated to be cheaper than the plain SubPlan and than Memoize by
+ * pg_middleout.keyed_lookup_margin times. pg_middleout.force_keyed_lookup
+ * applies it to every eligible SubPlan Memoize didn't take, without costing;
+ * it is meant for testing.
  *
  * Copyright (c) 2026, Andrei Lepikhov
  *
@@ -114,10 +118,15 @@
 #define KL_QUERYID_MASK		UINT64CONST(0xFFFFFFFF00000000)
 #define KL_LOCATION_MAX		100000000
 
+/* Roughly what an allocation costs beyond its size, for the memory estimate */
+#define KL_CHUNK_HEADER		16
+
 /* The subquery s is always the only entry of the rewritten query's rtable */
 #define KL_SOURCE_RTI		1
 
+static bool enable_keyed_lookup = false;
 static bool force_keyed_lookup = false;
+static double keyed_lookup_margin = 10.0;
 static int	keyed_lookup_mem_limit = 256 * 1024;	/* kB */
 
 static planner_hook_type prev_planner_hook = NULL;
@@ -157,6 +166,7 @@ typedef struct KLPlanningState
 {
 	List	   *candidates;
 	Bitmapset  *replaced;		/* plan_ids already served by a KeyedLookup */
+	Bitmapset  *rejected;		/* plan_ids a KeyedLookup was refused for */
 	List	   *tagged_queries; /* original subselects we stamped */
 	List	   *tagged_vars;	/* original Vars we stamped ... */
 	List	   *saved_locations;	/* ... and their former locations */
@@ -651,7 +661,7 @@ kl_planner(Query *parse, const char *query_string, int cursorOptions,
 	KLPlanningState *volatile state = NULL;
 	PlannedStmt *result;
 
-	if (force_keyed_lookup)
+	if (enable_keyed_lookup || force_keyed_lookup)
 		state = palloc0_object(KLPlanningState);
 
 	PG_TRY();
@@ -695,8 +705,14 @@ kl_planner(Query *parse, const char *query_string, int cursorOptions,
 bool
 keyed_lookup_enabled(void)
 {
-	return force_keyed_lookup && kl_state != NULL &&
+	return (enable_keyed_lookup || force_keyed_lookup) && kl_state != NULL &&
 		kl_state->candidates != NIL;
+}
+
+bool
+keyed_lookup_forced(void)
+{
+	return force_keyed_lookup;
 }
 
 bool
@@ -1298,6 +1314,32 @@ kl_plan_fallback(PlannerInfo *root, Query *query, Bitmapset *params,
 }
 
 /*
+ * The share of the hash space the build is expected to evict to stay under
+ * keyed_lookup_mem_limit, for 'rows' rows of 'width' bytes with 'nkeys' keys:
+ * 0, 1/2, 3/4, ... A row takes its minimal tuple, its KLRow with the key
+ * Datums and a list cell, each allocation with a chunk header; the buckets
+ * and the keys that aren't passed by value are left out.
+ */
+static double
+kl_evicted_share(double rows, int width, int nkeys)
+{
+	double		row_space;
+	double		size;
+	double		limit = (double) keyed_lookup_mem_limit * 1024.0;
+	double		kept = 1.0;
+
+	row_space = MAXALIGN(SizeofMinimalTupleHeader + width) +
+		MAXALIGN(offsetof(KLRow, keys) + nkeys * sizeof(Datum)) +
+		sizeof(ListCell) + 2 * KL_CHUNK_HEADER;
+	size = rows * row_space;
+
+	while (size * kept > limit && kept > 1.0e-9)
+		kept /= 2.0;
+
+	return 1.0 - kept;
+}
+
+/*
  * Undo what a refused attempt left in the planner's global state.
  *
  * Planning the rewritten query or the fallback may have made subplans of its
@@ -1322,16 +1364,18 @@ kl_forget_attempt(PlannerGlobal *glob, int nsubplans, PlannerInfo *parent_root,
 		parent_root->plan_params = saved_plan_params;
 }
 
-static bool kl_try_subplan(PlannerInfo *root, SubPlan *splan,
-						   Cost *startup_cost, Cost *per_call_cost);
+static bool kl_try_subplan(PlannerInfo *root, SubPlan *splan, double calls,
+						   Cost rival_cost);
 
 /*
- * Serve the SubPlan from a KeyedLookup. On success, *startup_cost and
- * *per_call_cost are the costs of the SubPlan with the new plan.
+ * Serve the SubPlan from a KeyedLookup if it is applicable and, unless
+ * 'rival_cost' is negative, if its cost over 'calls' calls is lower than
+ * 'rival_cost' by keyed_lookup_margin times. 'rival_cost' is what the best
+ * other strategy costs over the same calls.
  */
 bool
-keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan,
-					 Cost *startup_cost, Cost *per_call_cost)
+keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan, double calls,
+					 Cost rival_cost)
 {
 	PlannerGlobal *glob = root->glob;
 	int			nsubplans = list_length(glob->subplans);
@@ -1342,16 +1386,21 @@ keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan,
 											splan->plan_id - 1))->parent_root;
 	saved_plan_params = parent_root != NULL ? parent_root->plan_params : NIL;
 
-	if (kl_try_subplan(root, splan, startup_cost, per_call_cost))
+	if (kl_try_subplan(root, splan, calls, rival_cost))
 		return true;
 
 	kl_forget_attempt(glob, nsubplans, parent_root, saved_plan_params);
+
+	/* Don't plan it again for another copy of the same SubPlan */
+	if (kl_state != NULL)
+		kl_state->rejected = bms_add_member(kl_state->rejected,
+											splan->plan_id);
 	return false;
 }
 
 static bool
-kl_try_subplan(PlannerInfo *root, SubPlan *splan,
-			   Cost *startup_cost, Cost *per_call_cost)
+kl_try_subplan(PlannerInfo *root, SubPlan *splan, double calls,
+			   Cost rival_cost)
 {
 	PlannerGlobal *glob = root->glob;
 	PlannerInfo *subroot;
@@ -1387,10 +1436,15 @@ kl_try_subplan(PlannerInfo *root, SubPlan *splan,
 	Cost		lookup_total;
 	Cost		run_startup;
 	Cost		run_total;
+	Cost		sp_startup_cost;
+	Cost		sp_per_call_cost;
+	Cost		kl_cost;
+	double		evicted;
 	QualCost	qual_cost;
 	ListCell   *lc;
 
-	if (!keyed_lookup_enabled() || keyed_lookup_done(splan))
+	if (!keyed_lookup_enabled() || keyed_lookup_done(splan) ||
+		bms_is_member(splan->plan_id, kl_state->rejected))
 		return false;
 
 	if (splan->args == NIL || splan->useHashTable ||
@@ -1517,6 +1571,63 @@ kl_try_subplan(PlannerInfo *root, SubPlan *splan,
 		return false;
 
 	/*
+	 * Costs. The build - the plan of s, hashing and storing its rows, charged
+	 * as cost_hashjoin() charges the Hash node - runs once, on the first
+	 * call. A lookup takes the rows of one key: the scan's row estimate, since
+	 * the parameter filter is part of it.
+	 */
+	build_cost = scan->subplan->total_cost + scan->subplan->plan_rows *
+		(cpu_operator_cost * list_length(keycols) + cpu_tuple_cost);
+	cost_qual_eval(&qual_cost, other_quals, root);
+	lookup_startup = cpu_operator_cost * list_length(keycols);
+	lookup_total = lookup_startup + scan->scan.plan.plan_rows *
+		(cpu_tuple_cost + cpu_operator_cost * list_length(keycols) +
+		 qual_cost.per_tuple);
+
+	/*
+	 * One call runs the upper part over the rows of one key: the plan
+	 * without the scan of s and the parameter filter over all its rows, plus
+	 * the lookup. A node above that reads its whole input before returning a
+	 * row (Agg, Sort) has the scan's total cost in its startup cost; others
+	 * only its startup cost.
+	 */
+	run_total = top_total - scan_total + lookup_total;
+	if (top_startup >= scan_total)
+		run_startup = top_startup - scan_total + lookup_total;
+	else
+		run_startup = top_startup - scan_startup + lookup_startup;
+	run_startup = Max(run_startup, 0.0);
+
+	subplan_costs(splan, plan, run_startup, run_total,
+				  &sp_startup_cost, &sp_per_call_cost);
+	sp_startup_cost += build_cost;
+
+	/*
+	 * If the table won't fit under the memory limit, the build evicts half of
+	 * the hash space at a time until it does, and the evicted share of the
+	 * calls goes to the fallback. A fallback call scans s for one key, as the
+	 * correlated plan does: charge it the plain SubPlan's cost per call.
+	 */
+	evicted = kl_evicted_share(scan->subplan->plan_rows,
+							   scan->subplan->plan_width,
+							   list_length(keycols));
+	sp_per_call_cost = (1.0 - evicted) * sp_per_call_cost +
+		evicted * splan->per_call_cost;
+
+	/*
+	 * Unless forced, the KeyedLookup must beat the best of the other
+	 * strategies by the margin.
+	 */
+	kl_cost = sp_startup_cost + calls * sp_per_call_cost;
+	if (rival_cost >= 0.0)
+	{
+		elog(DEBUG1, "keyed lookup for SubPlan %s: %.0f calls, cost %.2f, best other %.2f",
+			 splan->plan_name, calls, kl_cost, rival_cost);
+		if (kl_cost * keyed_lookup_margin >= rival_cost)
+			return false;
+	}
+
+	/*
 	 * Plan the per-key fallback, used for the keys whose rows didn't fit
 	 * under the memory limit.
 	 */
@@ -1556,19 +1667,7 @@ kl_try_subplan(PlannerInfo *root, SubPlan *splan,
 	cscan->methods = &kl_scan_methods;
 	cscan->flags = 0;
 
-	/*
-	 * Costs. The node shows the build as its startup cost, like a Hash node,
-	 * and a lookup as its run cost: the rows of one key, its share of the
-	 * scan's row estimate, since the parameter filter is part of it.
-	 */
-	build_cost = scan->subplan->total_cost +
-		scan->subplan->plan_rows * cpu_operator_cost * list_length(keycols);
-	cost_qual_eval(&qual_cost, other_quals, root);
-	lookup_startup = cpu_operator_cost * list_length(keycols);
-	lookup_total = lookup_startup + scan->scan.plan.plan_rows *
-		(cpu_tuple_cost + cpu_operator_cost * list_length(keycols) +
-		 qual_cost.per_tuple);
-
+	/* The build as the startup cost, like a Hash node; a lookup as the run */
 	cscan->scan.plan.startup_cost = build_cost;
 	cscan->scan.plan.total_cost = build_cost + lookup_total;
 	cscan->scan.plan.plan_rows = scan->scan.plan.plan_rows;
@@ -1599,26 +1698,10 @@ kl_try_subplan(PlannerInfo *root, SubPlan *splan,
 
 	kl_state->replaced = bms_add_member(kl_state->replaced, splan->plan_id);
 
-	/*
-	 * One call runs the upper part over the rows of one key: the plan
-	 * without the scan of s and the parameter filter over all its rows, plus
-	 * the lookup. A node above that reads its whole input before returning a
-	 * row (Agg, Sort) has the scan's total cost in its startup cost; others
-	 * only its startup cost. The build runs once, on the first call.
-	 */
-	run_total = top_total - scan_total + lookup_total;
-	if (top_startup >= scan_total)
-		run_startup = top_startup - scan_total + lookup_total;
-	else
-		run_startup = top_startup - scan_startup + lookup_startup;
-	run_startup = Max(run_startup, 0.0);
-
-	subplan_costs(splan, plan, run_startup, run_total,
-				  startup_cost, per_call_cost);
-	*startup_cost += build_cost;
 
 	elog(DEBUG1, "keyed lookup serves SubPlan %s (%d key(s)), startup cost %.2f, cost per call %.4f",
-		 splan->plan_name, list_length(keycols), *startup_cost, *per_call_cost);
+		 splan->plan_name, list_length(keycols), sp_startup_cost,
+		 sp_per_call_cost);
 
 	return true;
 }
@@ -2143,9 +2226,33 @@ kl_explain(CustomScanState *node, List *ancestors, ExplainState *es)
 void
 keyed_lookup_init(void)
 {
+	DefineCustomBoolVariable(EXTENSION_NAME ".keyed_lookup",
+							 "Let costing serve correlated SubPlans from a KeyedLookup",
+							 "A SubPlan gets a KeyedLookup when it is estimated to be cheaper than the plain SubPlan and than Memoize by pg_middleout.keyed_lookup_margin times.",
+							 &enable_keyed_lookup,
+							 false,
+							 PGC_USERSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
+	DefineCustomRealVariable(EXTENSION_NAME ".keyed_lookup_margin",
+							 "How many times cheaper than the other strategies a KeyedLookup must be estimated to be chosen",
+							 "Keeps the choice to the cases where KeyedLookup wins by far, so the estimate's errors don't matter. Meant for tuning; may go away.",
+							 &keyed_lookup_margin,
+							 10.0,
+							 1.0,
+							 1.0e6,
+							 PGC_USERSET,
+							 GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
+							 NULL,
+							 NULL,
+							 NULL);
+
 	DefineCustomBoolVariable(EXTENSION_NAME ".force_keyed_lookup",
 							 "Serve every eligible correlated SubPlan from a KeyedLookup",
-							 "The scan/join part of the subquery is executed once and hashed by its correlation keys. No costing is done; meant for testing.",
+							 "The scan/join part of the subquery is executed once and hashed by its correlation keys. Memoize, if it takes the SubPlan, goes first; otherwise no costing is done. Meant for testing.",
 							 &force_keyed_lookup,
 							 false,
 							 PGC_SUSET,

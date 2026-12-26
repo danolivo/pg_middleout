@@ -28,8 +28,9 @@ extern void subplan_costs(SubPlan *splan, Plan *plan,
 /* keyed_lookup.c */
 extern void keyed_lookup_init(void);
 extern bool keyed_lookup_enabled(void);
+extern bool keyed_lookup_forced(void);
 extern bool keyed_lookup_done(SubPlan *splan);
 extern bool keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan,
-								 Cost *startup_cost, Cost *per_call_cost);
+								 double calls, Cost rival_cost);
 
 #endif							/* PG_MIDDLEOUT_H */
