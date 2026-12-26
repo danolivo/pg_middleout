@@ -23,8 +23,8 @@ ANALYZE kl_posts, kl_comments;
 EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id) AS n
 FROM kl_posts p ORDER BY p.id;
-                     QUERY PLAN                      
------------------------------------------------------
+                      QUERY PLAN                       
+-------------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
@@ -33,7 +33,9 @@ FROM kl_posts p ORDER BY p.id;
                  ->  Custom Scan (KeyedLookup)
                        Lookup Key: kl_key1 = p.id
                        ->  Seq Scan on kl_comments c
-(8 rows)
+                       ->  Seq Scan on kl_comments c_1
+                             Filter: (postid = p.id)
+(10 rows)
 
 SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id) AS n
 FROM kl_posts p ORDER BY p.id;
@@ -69,15 +71,17 @@ FROM kl_posts p;
                  Hits: 7
                  Misses: 6
                  ->  Seq Scan on kl_comments c (actual rows=41.00 loops=1)
-(9 rows)
+                 ->  Seq Scan on kl_comments c_1 (never executed)
+                       Filter: (postid = p.id)
+(11 rows)
 
 -- A grouped subquery has no row for a missing key
 EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT sum(c.id) FROM kl_comments c WHERE c.postid = p.id
               GROUP BY c.postid) AS s
 FROM kl_posts p ORDER BY p.id;
-                     QUERY PLAN                      
------------------------------------------------------
+                      QUERY PLAN                       
+-------------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
@@ -87,7 +91,9 @@ FROM kl_posts p ORDER BY p.id;
                  ->  Custom Scan (KeyedLookup)
                        Lookup Key: kl_key1 = p.id
                        ->  Seq Scan on kl_comments c
-(9 rows)
+                       ->  Seq Scan on kl_comments c_1
+                             Filter: (postid = p.id)
+(11 rows)
 
 SELECT p.id, (SELECT sum(c.id) FROM kl_comments c WHERE c.postid = p.id
               GROUP BY c.postid) AS s
@@ -113,8 +119,8 @@ FROM kl_posts p ORDER BY p.id;
 EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT c.tag FROM kl_comments c WHERE c.id = p.id) AS ctag
 FROM kl_posts p ORDER BY p.id;
-                  QUERY PLAN                   
------------------------------------------------
+                   QUERY PLAN                    
+-------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
@@ -122,7 +128,9 @@ FROM kl_posts p ORDER BY p.id;
            ->  Custom Scan (KeyedLookup)
                  Lookup Key: kl_key1 = p.id
                  ->  Seq Scan on kl_comments c
-(7 rows)
+                 ->  Seq Scan on kl_comments c_1
+                       Filter: (id = p.id)
+(9 rows)
 
 SELECT p.id, (SELECT c.tag FROM kl_comments c WHERE c.id = p.id) AS ctag
 FROM kl_posts p ORDER BY p.id;
@@ -176,8 +184,8 @@ WHERE EXISTS (SELECT 1 FROM kl_comments c WHERE c.postid = p.id AND c.id > 20
               GROUP BY c.tag HAVING count(*) > 2)
    OR p.owner = 0
 ORDER BY p.id;
-                        QUERY PLAN                         
------------------------------------------------------------
+                             QUERY PLAN                              
+---------------------------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
@@ -190,7 +198,9 @@ ORDER BY p.id;
                        Lookup Key: kl_key1 = p.id
                        ->  Seq Scan on kl_comments c
                              Filter: (id > 20)
-(12 rows)
+                       ->  Seq Scan on kl_comments c_1
+                             Filter: ((id > 20) AND (postid = p.id))
+(14 rows)
 
 SELECT p.id FROM kl_posts p
 WHERE EXISTS (SELECT 1 FROM kl_comments c WHERE c.postid = p.id AND c.id > 20
@@ -224,7 +234,9 @@ ORDER BY p.id;
            ->  Custom Scan (KeyedLookup)
                  Lookup Key: kl_key1 = p.owner
                  ->  Seq Scan on kl_comments c
-(8 rows)
+                 ->  Seq Scan on kl_comments c_1
+                       Filter: (postid = p.owner)
+(10 rows)
 
 SELECT p.id FROM kl_posts p
 WHERE p.score IN (SELECT c.id FROM kl_comments c WHERE c.postid = p.owner)
@@ -242,8 +254,8 @@ EXPLAIN (COSTS OFF)
 SELECT p.id, ARRAY(SELECT c.id FROM kl_comments c WHERE c.postid = p.id
                    ORDER BY c.id DESC) AS ids
 FROM kl_posts p ORDER BY p.id;
-                     QUERY PLAN                      
------------------------------------------------------
+                      QUERY PLAN                       
+-------------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
@@ -253,7 +265,9 @@ FROM kl_posts p ORDER BY p.id;
                  ->  Custom Scan (KeyedLookup)
                        Lookup Key: kl_key1 = p.id
                        ->  Seq Scan on kl_comments c
-(9 rows)
+                       ->  Seq Scan on kl_comments c_1
+                             Filter: (postid = p.id)
+(11 rows)
 
 SELECT p.id, ARRAY(SELECT c.id FROM kl_comments c WHERE c.postid = p.id
                    ORDER BY c.id DESC) AS ids
@@ -280,8 +294,8 @@ EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT count(*) FROM kl_comments c
               WHERE c.postid = p.id AND c.id % 4 = p.owner AND c.id > 5) AS n
 FROM kl_posts p ORDER BY p.id;
-                             QUERY PLAN                              
----------------------------------------------------------------------
+                                         QUERY PLAN                                          
+---------------------------------------------------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
@@ -291,7 +305,9 @@ FROM kl_posts p ORDER BY p.id;
                        Lookup Key: kl_key1 = p.id, kl_key2 = p.owner
                        ->  Seq Scan on kl_comments c
                              Filter: (id > 5)
-(9 rows)
+                       ->  Seq Scan on kl_comments c_1
+                             Filter: ((id > 5) AND (postid = p.id) AND ((id % 4) = p.owner))
+(11 rows)
 
 SELECT p.id, (SELECT count(*) FROM kl_comments c
               WHERE c.postid = p.id AND c.id % 4 = p.owner AND c.id > 5) AS n
@@ -317,8 +333,8 @@ FROM kl_posts p ORDER BY p.id;
 EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT max(c.id) FROM kl_comments c WHERE c.bigpost = p.id) AS m
 FROM kl_posts p ORDER BY p.id;
-                     QUERY PLAN                      
------------------------------------------------------
+                      QUERY PLAN                       
+-------------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
@@ -327,7 +343,9 @@ FROM kl_posts p ORDER BY p.id;
                  ->  Custom Scan (KeyedLookup)
                        Lookup Key: kl_key1 = p.id
                        ->  Seq Scan on kl_comments c
-(8 rows)
+                       ->  Seq Scan on kl_comments c_1
+                             Filter: (bigpost = p.id)
+(10 rows)
 
 SELECT p.id, (SELECT max(c.id) FROM kl_comments c WHERE c.bigpost = p.id) AS m
 FROM kl_posts p ORDER BY p.id;
@@ -385,7 +403,9 @@ FROM (VALUES (1), (3)) o(k);
            ->  Custom Scan (KeyedLookup)
                  Lookup Key: kl_key1 = "*VALUES*".column1
                  ->  Seq Scan on kl_floats f
-(6 rows)
+                 ->  Seq Scan on kl_floats f_1
+                       Filter: (k = "*VALUES*".column1)
+(8 rows)
 
 SELECT k, (SELECT sum(f.v) FROM kl_floats f WHERE f.k = o.k) AS s
 FROM (VALUES (1), (3)) o(k);
@@ -403,8 +423,8 @@ EXPLAIN (COSTS OFF)
 WITH rp AS (SELECT id + 1 AS next, owner FROM kl_posts)
 SELECT rp.next, (SELECT count(*) FROM kl_comments c WHERE c.postid = rp.next)
 FROM rp ORDER BY 1;
-                          QUERY PLAN                           
----------------------------------------------------------------
+                            QUERY PLAN                            
+------------------------------------------------------------------
  Sort
    Sort Key: ((kl_posts.id + 1))
    ->  Seq Scan on kl_posts
@@ -413,7 +433,9 @@ FROM rp ORDER BY 1;
                  ->  Custom Scan (KeyedLookup)
                        Lookup Key: kl_key1 = (kl_posts.id + 1)
                        ->  Seq Scan on kl_comments c
-(8 rows)
+                       ->  Seq Scan on kl_comments c_1
+                             Filter: (postid = (kl_posts.id + 1))
+(10 rows)
 
 WITH rp AS (SELECT id + 1 AS next, owner FROM kl_posts)
 SELECT rp.next, (SELECT count(*) FROM kl_comments c WHERE c.postid = rp.next)
@@ -440,8 +462,8 @@ EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT count(*) FILTER (WHERE c.id > p.score * 5)
               FROM kl_comments c WHERE c.postid = p.id) AS n
 FROM kl_posts p ORDER BY p.id;
-                     QUERY PLAN                      
------------------------------------------------------
+                      QUERY PLAN                       
+-------------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
@@ -450,7 +472,9 @@ FROM kl_posts p ORDER BY p.id;
                  ->  Custom Scan (KeyedLookup)
                        Lookup Key: kl_key1 = p.id
                        ->  Seq Scan on kl_comments c
-(8 rows)
+                       ->  Seq Scan on kl_comments c_1
+                             Filter: (postid = p.id)
+(10 rows)
 
 SELECT p.id, (SELECT count(*) FILTER (WHERE c.id > p.score * 5)
               FROM kl_comments c WHERE c.postid = p.id) AS n
@@ -477,8 +501,8 @@ EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT c.id FROM kl_comments c WHERE c.postid = p.id
               ORDER BY c.id LIMIT 1 OFFSET 1) AS second
 FROM kl_posts p ORDER BY p.id;
-                        QUERY PLAN                         
------------------------------------------------------------
+                         QUERY PLAN                          
+-------------------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
@@ -489,7 +513,9 @@ FROM kl_posts p ORDER BY p.id;
                        ->  Custom Scan (KeyedLookup)
                              Lookup Key: kl_key1 = p.id
                              ->  Seq Scan on kl_comments c
-(10 rows)
+                             ->  Seq Scan on kl_comments c_1
+                                   Filter: (postid = p.id)
+(12 rows)
 
 SELECT p.id, (SELECT c.id FROM kl_comments c WHERE c.postid = p.id
               ORDER BY c.id LIMIT 1 OFFSET 1) AS second
@@ -546,8 +572,8 @@ EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id
               HAVING count(*) < 5) AS n
 FROM kl_posts p ORDER BY p.id;
-                     QUERY PLAN                      
------------------------------------------------------
+                      QUERY PLAN                       
+-------------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
@@ -557,7 +583,9 @@ FROM kl_posts p ORDER BY p.id;
                  ->  Custom Scan (KeyedLookup)
                        Lookup Key: kl_key1 = p.id
                        ->  Seq Scan on kl_comments c
-(9 rows)
+                       ->  Seq Scan on kl_comments c_1
+                             Filter: (postid = p.id)
+(11 rows)
 
 SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id
               HAVING count(*) < 5) AS n
@@ -725,6 +753,60 @@ WHERE p.score = (SELECT max(q.score) FROM kl_posts q
 (11 rows)
 
 --
+-- Memory limit: once the table is full, half of the hash space after another
+-- is evicted, and the keys there are served by the per-key fallback. The
+-- numbers depend on the platform's allocator, so only check that the
+-- fallback was used and that the results don't change.
+--
+CREATE TABLE kl_big (k int, v text);
+INSERT INTO kl_big SELECT g % 300, repeat('x', 50) FROM generate_series(1, 6000) g;
+ANALYZE kl_big;
+CREATE FUNCTION kl_fallback_calls(query text) RETURNS bigint
+LANGUAGE plpgsql AS $$
+DECLARE
+  plan json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) '
+          || query INTO plan;
+  RETURN (SELECT coalesce(max((m[1])::bigint), 0)
+          FROM regexp_matches(plan::text, '"Fallback Calls": ([0-9]+)', 'g') m);
+END;
+$$;
+SET pg_middleout.keyed_lookup_mem_limit = '64kB';
+SELECT kl_fallback_calls('SELECT g, (SELECT count(*) FROM kl_big b WHERE b.k = g)
+                          FROM generate_series(1, 300) g') > 0 AS used_fallback;
+ used_fallback 
+---------------
+ t
+(1 row)
+
+SELECT sum(n), count(*) FILTER (WHERE n = 0)
+FROM (SELECT g, (SELECT count(*) FROM kl_big b WHERE b.k = g) AS n
+      FROM generate_series(1, 300) g) s;
+ sum  | count 
+------+-------
+ 5980 |     1
+(1 row)
+
+RESET pg_middleout.keyed_lookup_mem_limit;
+SELECT kl_fallback_calls('SELECT g, (SELECT count(*) FROM kl_big b WHERE b.k = g)
+                          FROM generate_series(1, 300) g') AS fallback_calls;
+ fallback_calls 
+----------------
+              0
+(1 row)
+
+SELECT sum(n), count(*) FILTER (WHERE n = 0)
+FROM (SELECT g, (SELECT count(*) FROM kl_big b WHERE b.k = g) AS n
+      FROM generate_series(1, 300) g) s;
+ sum  | count 
+------+-------
+ 5980 |     1
+(1 row)
+
+DROP FUNCTION kl_fallback_calls(text);
+DROP TABLE kl_big;
+--
 -- With Memoize enabled, it goes first: KeyedLookup takes the SubPlans that
 -- Memoize refuses. Repeated keys get Memoize, unique ones KeyedLookup.
 --
@@ -754,7 +836,9 @@ FROM kl_outer o;
            ->  Custom Scan (KeyedLookup)
                  Lookup Key: kl_key1 = o.id
                  ->  Seq Scan on kl_inner i_1
-(13 rows)
+                 ->  Seq Scan on kl_inner i_2
+                       Filter: (k = o.id)
+(15 rows)
 
 SELECT count(*), sum(by_group), sum(by_id)
 FROM (SELECT o.id,
