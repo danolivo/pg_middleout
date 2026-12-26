@@ -199,8 +199,8 @@ typedef struct KeyedLookupState
 	PlanState  *source;
 	PlanState  *fallback;		/* rows of s for one key, per call */
 	Size		mem_limit;
-	Size		mem_used;		/* what the table takes */
-	long		entries_charged;	/* most hash entries ever allocated */
+	Size		mem_used;		/* what the stored rows and their lists take */
+	MemoryContext hashcxt;		/* dynahash's own context for the table */
 
 	/*
 	 * Keys whose hash has a nonzero bit under evict_mask were evicted to
@@ -1629,6 +1629,18 @@ kl_list_space(List *list)
 	return space;
 }
 
+/*
+ * Memory the table takes: the rows we count ourselves, plus all dynahash
+ * holds. dynahash keeps removed entries on its freelist and never shrinks its
+ * directory or segments, so its share only grows and eviction doesn't
+ * release it.
+ */
+static Size
+kl_table_space(KeyedLookupState *kls)
+{
+	return kls->mem_used + MemoryContextMemAllocated(kls->hashcxt, true);
+}
+
 /* Is the key with this hash evicted to the fallback? */
 static inline bool
 kl_evicted(KeyedLookupState *kls, uint32 hash)
@@ -1718,6 +1730,10 @@ kl_build(KeyedLookupState *kls)
 	kls->table = hash_create("KeyedLookup", 1024, &ctl,
 							 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 
+	/* hash_create() made its private context the newest child of tablecxt */
+	kls->hashcxt = kls->tablecxt->firstchild;
+	Assert(kls->hashcxt != NULL && strcmp(kls->hashcxt->name, "dynahash") == 0);
+
 	for (;;)
 	{
 		TupleTableSlot *slot;
@@ -1778,24 +1794,7 @@ kl_build(KeyedLookupState *kls)
 
 		bucket = (KLBucket *) hash_search(kls->table, &hash, HASH_ENTER, &found);
 		if (!found)
-		{
-			long		nentries = hash_get_num_entries(kls->table);
-
 			bucket->rows = NIL;
-
-			/*
-			 * dynahash keeps removed entries on its freelist and reuses them,
-			 * so the memory entries take grows with the most entries ever
-			 * live, not with the current count, and eviction doesn't release
-			 * it.
-			 */
-			if (nentries > kls->entries_charged)
-			{
-				kls->mem_used += (nentries - kls->entries_charged) *
-					(MAXALIGN(sizeof(HASHELEMENT)) + MAXALIGN(sizeof(KLBucket)));
-				kls->entries_charged = nentries;
-			}
-		}
 
 		/* The list may grow: count what it takes after the append */
 		kls->mem_used -= kl_list_space(bucket->rows);
@@ -1806,7 +1805,7 @@ kl_build(KeyedLookupState *kls)
 		kls->rows_stored += 1;
 		kls->mem_used += kl_row_space(kls, row);
 
-		while (kls->mem_used > kls->mem_limit && kls->evict_bits < 32)
+		while (kl_table_space(kls) > kls->mem_limit && kls->evict_bits < 32)
 			kl_evict_half(kls);
 	}
 
