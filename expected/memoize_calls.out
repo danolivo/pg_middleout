@@ -95,6 +95,50 @@ WHERE p.kind < (SELECT count(*) FROM lines l WHERE l.pid = p.id);
                              Index Cond: (pid = p.id)
 (9 rows)
 
+-- A SubPlan in the argument of an aggregate runs once per input row of the
+-- Aggregate, not once per row it emits: 30000 lines over 1000 parts, memoize.
+EXPLAIN (COSTS OFF)
+SELECT sum((SELECT p.kind FROM parts p WHERE p.id = l.pid)) FROM lines l;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Aggregate
+   ->  Seq Scan on lines l
+   SubPlan expr_1
+     ->  Memoize
+           Cache Key: l.pid
+           Cache Mode: binary
+           ->  Index Scan using parts_pkey on parts p
+                 Index Cond: (id = l.pid)
+(8 rows)
+
+SELECT sum((SELECT p.kind FROM parts p WHERE p.id = l.pid)) FROM lines l;
+  sum   
+--------
+ 135000
+(1 row)
+
+-- The same below a Sort by the aggregate: the Sort emits ten rows, but the
+-- SubPlan still runs for each of the 30000 lines.
+EXPLAIN (COSTS OFF)
+SELECT l.pid % 10, sum((SELECT p.kind FROM parts p WHERE p.id = l.pid)) AS s
+FROM lines l GROUP BY 1 ORDER BY 2;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Sort
+   Sort Key: (sum((SubPlan expr_1)))
+   ->  GroupAggregate
+         Group Key: ((l.pid % 10))
+         ->  Sort
+               Sort Key: ((l.pid % 10))
+               ->  Seq Scan on lines l
+         SubPlan expr_1
+           ->  Memoize
+                 Cache Key: l.pid
+                 Cache Mode: binary
+                 ->  Index Scan using parts_pkey on parts p
+                       Index Cond: (id = l.pid)
+(13 rows)
+
 -- Memoization must not change the result
 SELECT sum(l.qty) FROM parts p JOIN lines l ON l.pid = p.id
 WHERE p.kind = 1
