@@ -265,13 +265,17 @@ FROM (SELECT g, (SELECT count(*) FROM kl_big b WHERE b.k = g) AS n
 DROP FUNCTION kl_fallback_calls(text);
 DROP TABLE kl_big;
 
--- After 32 halvings nothing may stay, not even a key whose hash is 0:
--- hashtext('k10980173765') is 0x61C88647, which hash_combine() with the
--- initial 0 turns into 0. All of its rows must be evicted, and both lookups
--- must go to the fallback.
+-- After 32 halvings nothing may stay, not even a key whose hash is 0.
+-- hash_combine() with the initial 0 turns 0x61C88647 into 0, and hashtext()
+-- gives that for 'k10980173765' on little-endian machines and for
+-- 'k00762398098' on big-endian ones (hash_bytes() reads words in the native
+-- byte order). Store rows of both, so one of them has hash 0 on any machine:
+-- all rows must be evicted, and every lookup must go to the fallback.
 CREATE TABLE kl_zero (k text, v text);
 INSERT INTO kl_zero
-  SELECT 'k10980173765', repeat('x', 50) FROM generate_series(1, 3000);
+  SELECT k, repeat('x', 50)
+  FROM unnest(ARRAY['k10980173765', 'k00762398098']) k,
+       generate_series(1, 1500);
 ANALYZE kl_zero;
 CREATE FUNCTION kl_lookup_stats(query text) RETURNS text
 LANGUAGE plpgsql AS $$
@@ -288,9 +292,10 @@ END;
 $$;
 SET pg_middleout.keyed_lookup_mem_limit = '64kB';
 SELECT kl_lookup_stats('SELECT v.g, (SELECT count(*) FROM kl_zero z WHERE z.k = v.g)
-                        FROM (VALUES (''k10980173765''), (''other'')) v(g)');
+                        FROM (VALUES (''k10980173765''), (''k00762398098''),
+                                     (''other'')) v(g)');
 SELECT v.g, (SELECT count(*) FROM kl_zero z WHERE z.k = v.g) AS n
-FROM (VALUES ('k10980173765'), ('other')) v(g);
+FROM (VALUES ('k10980173765'), ('k00762398098'), ('other')) v(g);
 RESET pg_middleout.keyed_lookup_mem_limit;
 DROP FUNCTION kl_lookup_stats(text);
 DROP TABLE kl_zero;
