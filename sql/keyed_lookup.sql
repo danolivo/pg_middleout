@@ -230,6 +230,28 @@ WHERE p.score = (SELECT max(q.score) FROM kl_posts q
                    AND EXISTS (SELECT 1 FROM kl_comments c
                                WHERE c.postid = q.id AND c.id = p.id));
 
+--
+-- With Memoize enabled, it goes first: KeyedLookup takes the SubPlans that
+-- Memoize refuses. Repeated keys get Memoize, unique ones KeyedLookup.
+--
+SET pg_middleout.memoize_subplan = 'on';
+CREATE TABLE kl_outer (id int, grp int);
+CREATE TABLE kl_inner (k int, v int);
+INSERT INTO kl_outer SELECT g, g % 3 FROM generate_series(1, 2000) g;
+INSERT INTO kl_inner SELECT g % 2000, g FROM generate_series(1, 20000) g;
+ANALYZE kl_outer, kl_inner;
+EXPLAIN (COSTS OFF)
+SELECT o.id,
+       (SELECT count(*) FROM kl_inner i WHERE i.k = o.grp) AS by_group,
+       (SELECT count(*) FROM kl_inner i WHERE i.k = o.id) AS by_id
+FROM kl_outer o;
+SELECT count(*), sum(by_group), sum(by_id)
+FROM (SELECT o.id,
+             (SELECT count(*) FROM kl_inner i WHERE i.k = o.grp) AS by_group,
+             (SELECT count(*) FROM kl_inner i WHERE i.k = o.id) AS by_id
+      FROM kl_outer o) s;
+DROP TABLE kl_outer, kl_inner;
+
 RESET pg_middleout.force_keyed_lookup;
 RESET pg_middleout.memoize_subplan;
 DROP TABLE kl_posts, kl_comments;

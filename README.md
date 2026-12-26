@@ -169,9 +169,12 @@ float overflow in `sum`) are never evaluated for them. Only the remaining
 build side of a hash join; SQL doesn't fix the evaluation order of `WHERE`
 clauses anyway.
 
-So far the node is applied unconditionally, without any costing, to every
-eligible `SubPlan` when `pg_middleout.force_keyed_lookup` (`SUSET`, default
-`off`) is on. It takes precedence over `Memoize`. It is meant for testing.
+So far the node has no costing of its own: when
+`pg_middleout.force_keyed_lookup` (`SUSET`, default `off`) is on, it is
+applied to every eligible `SubPlan` that `Memoize` didn't take. `Memoize`,
+costed or forced, goes first; with `pg_middleout.memoize_subplan = off`,
+`KeyedLookup` takes every eligible `SubPlan`, which is how the tests run it.
+Repeated keys thus go to `Memoize` and unique ones to `KeyedLookup`.
 
 A subquery is eligible when:
 

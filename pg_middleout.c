@@ -841,7 +841,173 @@ contains_grouping_sets(const PlannerInfo *root)
 }
 
 /*
- * Detect a SubPlan node and try to memoize it.
+ * Try to insert Memoize on top of the SubPlan's plan. Returns true if it was
+ * inserted.
+ */
+static bool
+memoize_subplan(PathWalkerCtx *ctx, SubPlan *splan)
+{
+	MemoizePath *mpath;
+	PlannerInfo *root = ctx->root;
+	PlannerInfo *subroot;
+	Path	   *subpath;
+	List	   *param_exprs = NIL;
+	List	   *hash_operators = NIL;
+	bool		binary_mode = false;
+	Plan	   *plan;
+	ListCell   *lc,
+			   *lc1,
+			   *lc2;
+	List	   *params = NIL;
+	List	   *saved_minmax_aggs = NIL;
+	PlannerInfo *proot;
+	RelOptInfo *final_rel;
+
+	subroot = list_nth(root->glob->subroots, splan->plan_id - 1);
+	final_rel = fetch_upper_rel(subroot, UPPERREL_FINAL, NULL);
+	subpath = final_rel->cheapest_total_path;
+
+	/*
+	 * Our implementation has a fundamental flaw: a plan creation may cause
+	 * some changes in the root fields. Repeated calls may cause
+	 * inconsistency.
+	 * For now, we detected only one issue: minmax aggregates add InitPlan
+	 * into the root->glob lists.
+	 * Having no idea how to design it as an extension without repeating
+	 * plan creation, I just skip the memoisation of such plans. We need to
+	 * execute create_plan beforehand because the Memoize node should be
+	 * estimated and inserted when the upper plan is already at the end of
+	 * planning. It might be designed through the AlternativeSubplan
+	 * machinery, but setrefs will access statistical slots in this case.
+	 */
+	if (subroot->minmax_aggs != NIL)
+		return false;
+
+	if (IsA(subpath, MemoizePath))
+		/* We have already planned it and decided to insert Memoize, skip */
+		return false;
+
+	/*
+	 * Limit the feature a little bit: Allow references to the imemdiate
+	 * parent only. It simplifies the code drastically and may be OK as a
+	 * first approximation.
+	 */
+
+	if (splan->args == NIL)
+		return false;
+
+	/*
+	 * Pass through the parent root tree and detect any references to
+	 * upper query levels, higher than immediate parent.
+	 */
+	for (proot = subroot->parent_root; proot != NULL;
+		 proot = proot->parent_root)
+	{
+		if (proot->plan_params != NIL)
+			return false;
+	}
+
+	/*
+	 * Don't memoize subplan if it (or its subqueries) contain grouping sets
+	 * They affect PlannerInfo::grouping_map field during the plan creation
+	 * and may cause issues.
+	 */
+	if (contains_grouping_sets(subroot))
+		return false;
+
+	/*
+	 * Don't memoize a subplan whose tree contains volatile functions. A
+	 * cache hit serves a stored result on a repeated key instead of
+	 * re-executing, which would reduce the number of evaluations a volatile
+	 * function is entitled to (e.g. random(), nextval(), clock_timestamp()),
+	 * changing results and suppressing side effects. This mirrors the guard
+	 * in core's get_memoize_path(); checking the whole subquery covers its
+	 * target list, quals and any joins below it.
+	 */
+	if (contain_volatile_functions((Node *) subroot->parse))
+		return false;
+
+	/*
+	 * Convert references to immediate parent already materialised in the
+	 * SubPlan structure into a parameters list.
+	 */
+	forboth(lc1, splan->args, lc2, splan->parParam)
+	{
+		Param	   *param;
+		Node	   *arg = (Node *) lfirst(lc1);
+
+		param = makeNode(Param);
+		param->paramkind = PARAM_EXEC;
+		param->paramid = lfirst_int(lc2);
+		param->paramtype = exprType(arg);
+		param->paramtypmod = exprTypmod(arg);
+		param->paramcollid = exprCollation(arg);
+		param->location = exprLocation(arg);
+		params = lappend(params, param);
+	}
+
+	if (!paraminfo_get_equal_hashops(params, &param_exprs,
+									 &hash_operators, &binary_mode))
+		return false;
+
+	/* Build a memoized plan */
+
+	mpath = create_memoize_path(subroot, subpath->parent, subpath,
+								param_exprs, hash_operators, false,
+								binary_mode, ctx->calls);
+
+	saved_minmax_aggs = subroot->minmax_aggs;
+	subroot->minmax_aggs = NIL;
+	subroot->grouping_map = NULL;
+
+	plan = create_plan(subroot, (Path *) mpath);
+
+	/* TODO: cover by assertion checking */
+	if (list_difference_ptr(saved_minmax_aggs, subroot->minmax_aggs) != NIL)
+		elog(PANIC, "Planning with memoization of the subplan does not correspond the original one");
+
+	if (!force_memoize_subplan)
+	{
+		Cost		rescan_startup_cost;
+		Cost		rescan_total_cost;
+		Cost		curcost;
+
+		cost_memoize_rescan(subroot->parent_root, mpath, splan->args,
+							&rescan_startup_cost, &rescan_total_cost);
+
+		/* Now, we have to do something close to fix_alternative_subplan */
+		curcost = splan->startup_cost + ctx->calls * splan->per_call_cost;
+
+		elog(DEBUG5, "SubPlan Memoization costing: calls = %.0lf, current cost: %.4lf, memoized cost: %.4lf",
+			 MEMOIZE_EST_CALLS(mpath), curcost, rescan_startup_cost + ctx->calls * rescan_total_cost);
+
+		if (curcost <= rescan_startup_cost + ctx->calls * rescan_total_cost)
+			/* No gain: refuse memoising, go forth */
+			return false;
+	}
+
+	/*
+	 * To be consistent, replace path and plan nodes in the
+	 * subplan-related lists. Free previous data to nuke any possibly lost
+	 * references.
+	 */
+	lc = list_nth_cell(root->glob->subplans, splan->plan_id - 1);
+	pfree(lc->ptr_value);
+	lc->ptr_value = plan;
+
+	final_rel->cheapest_total_path = subpath;
+#if PG_VERSION_NUM >= 170000
+	lc = list_nth_cell(root->glob->subpaths, splan->plan_id - 1);
+	lc->ptr_value = mpath;
+#endif
+
+	return true;
+}
+
+/*
+ * Detect a SubPlan node and try to memoize it. If Memoize is not inserted -
+ * disabled, refused by costing or not applicable - try KeyedLookup, which
+ * applies only when pg_middleout.force_keyed_lookup is on.
  *
  * NOTE: We intentionally don't walk recursively into the SubPlan's plan tree
  * because we have simplified the feature by referencing only the immediate
@@ -850,8 +1016,9 @@ contains_grouping_sets(const PlannerInfo *root)
  * We don't replace the SubPlan node itself. Instead, once we decide a subplan
  * is worth memoising, we swap the plan it points to (via plan_id) in the
  * global subplans/subpaths lists for a Memoize-topped plan. The SubPlan node
- * in the expression tree, and the parallel subroots list, are left untouched,
- * so this can be a read-only walker rather than a mutator.
+ * in the expression tree is left untouched, so this can be a read-only walker
+ * rather than a mutator. (KeyedLookup also replaces the subroots entry: its
+ * plan comes from a rewritten query.)
  */
 static bool
 memoize_subplan_walker(Node *node, void *context)
@@ -863,170 +1030,22 @@ memoize_subplan_walker(Node *node, void *context)
 	{
 		SubPlan    *splan = (SubPlan *) node;
 		PathWalkerCtx *ctx = (PathWalkerCtx *) context;
-		MemoizePath *mpath;
-		PlannerInfo *root = ctx->root;
-		PlannerInfo *subroot;
-		Path	   *subpath;
-		List	   *param_exprs = NIL;
-		List	   *hash_operators = NIL;
-		bool		binary_mode = false;
-		Plan	   *plan;
-		ListCell   *lc,
-				   *lc1,
-				   *lc2;
-		List	   *params = NIL;
-		List	   *saved_minmax_aggs = NIL;
-		PlannerInfo *proot;
-		RelOptInfo *final_rel;
+		Plan	   *plan = list_nth(ctx->root->glob->subplans,
+									splan->plan_id - 1);
 
 		/* Already served by a KeyedLookup since an earlier visit */
 		if (keyed_lookup_done(splan))
 			return false;
 
-		/* KeyedLookup, when forced, takes precedence over Memoize */
-		if (keyed_lookup_subplan(root, splan))
-			return false;
-
-		if (!ctx->memoize)
-			return false;
-
-		subroot = list_nth(root->glob->subroots, splan->plan_id - 1);
-		final_rel = fetch_upper_rel(subroot, UPPERREL_FINAL, NULL);
-		subpath = final_rel->cheapest_total_path;
-
 		/*
-		 * Our implementation has a fundamental flaw: a plan creation may cause
-		 * some changes in the root fields. Repeated calls may cause
-		 * inconsistency.
-		 * For now, we detected only one issue: minmax aggregates add InitPlan
-		 * into the root->glob lists.
-		 * Having no idea how to design it as an extension without repeating
-		 * plan creation, I just skip the memoisation of such plans. We need to
-		 * execute create_plan beforehand because the Memoize node should be
-		 * estimated and inserted when the upper plan is already at the end of
-		 * planning. It might be designed through the AlternativeSubplan
-		 * machinery, but setrefs will access statistical slots in this case.
+		 * Memoize, costed or forced, goes first. KeyedLookup takes the
+		 * SubPlans it left: those it refused, or all of them when Memoize is
+		 * disabled.
 		 */
-		if (subroot->minmax_aggs != NIL)
+		if (IsA(plan, Memoize) || (ctx->memoize && memoize_subplan(ctx, splan)))
 			return false;
 
-		if (IsA(subpath, MemoizePath))
-			/* We have already planned it and decided to insert Memoize, skip */
-			return false;
-
-		/*
-		 * Limit the feature a little bit: Allow references to the imemdiate
-		 * parent only. It simplifies the code drastically and may be OK as a
-		 * first approximation.
-		 */
-
-		if (splan->args == NIL)
-			return false;
-
-		/*
-		 * Pass through the parent root tree and detect any references to
-		 * upper query levels, higher than immediate parent.
-		 */
-		for (proot = subroot->parent_root; proot != NULL;
-			 proot = proot->parent_root)
-		{
-			if (proot->plan_params != NIL)
-				return false;
-		}
-
-		/*
-		 * Don't memoize subplan if it (or its subqueries) contain grouping sets
-		 * They affect PlannerInfo::grouping_map field during the plan creation
-		 * and may cause issues.
-		 */
-		if (contains_grouping_sets(subroot))
-			return false;
-
-		/*
-		 * Don't memoize a subplan whose tree contains volatile functions. A
-		 * cache hit serves a stored result on a repeated key instead of
-		 * re-executing, which would reduce the number of evaluations a volatile
-		 * function is entitled to (e.g. random(), nextval(), clock_timestamp()),
-		 * changing results and suppressing side effects. This mirrors the guard
-		 * in core's get_memoize_path(); checking the whole subquery covers its
-		 * target list, quals and any joins below it.
-		 */
-		if (contain_volatile_functions((Node *) subroot->parse))
-			return false;
-
-		/*
-		 * Convert references to immediate parent already materialised in the
-		 * SubPlan structure into a parameters list.
-		 */
-		forboth(lc1, splan->args, lc2, splan->parParam)
-		{
-			Param	   *param;
-			Node	   *arg = (Node *) lfirst(lc1);
-
-			param = makeNode(Param);
-			param->paramkind = PARAM_EXEC;
-			param->paramid = lfirst_int(lc2);
-			param->paramtype = exprType(arg);
-			param->paramtypmod = exprTypmod(arg);
-			param->paramcollid = exprCollation(arg);
-			param->location = exprLocation(arg);
-			params = lappend(params, param);
-		}
-
-		if (!paraminfo_get_equal_hashops(params, &param_exprs,
-										 &hash_operators, &binary_mode))
-			return false;
-
-		/* Build a memoized plan */
-
-		mpath = create_memoize_path(subroot, subpath->parent, subpath,
-									param_exprs, hash_operators, false,
-									binary_mode, ctx->calls);
-
-		saved_minmax_aggs = subroot->minmax_aggs;
-		subroot->minmax_aggs = NIL;
-		subroot->grouping_map = NULL;
-
-		plan = create_plan(subroot, (Path *) mpath);
-
-		/* TODO: cover by assertion checking */
-		if (list_difference_ptr(saved_minmax_aggs, subroot->minmax_aggs) != NIL)
-			elog(PANIC, "Planning with memoization of the subplan does not correspond the original one");
-
-		if (!force_memoize_subplan)
-		{
-			Cost		rescan_startup_cost;
-			Cost		rescan_total_cost;
-			Cost		curcost;
-
-			cost_memoize_rescan(subroot->parent_root, mpath, splan->args,
-								&rescan_startup_cost, &rescan_total_cost);
-
-			/* Now, we have to do something close to fix_alternative_subplan */
-			curcost = splan->startup_cost + ctx->calls * splan->per_call_cost;
-
-			elog(DEBUG5, "SubPlan Memoization costing: calls = %.0lf, current cost: %.4lf, memoized cost: %.4lf",
-				 MEMOIZE_EST_CALLS(mpath), curcost, rescan_startup_cost + ctx->calls * rescan_total_cost);
-
-			if (curcost <= rescan_startup_cost + ctx->calls * rescan_total_cost)
-				/* No gain: refuse memoising, go forth */
-				return false;
-		}
-
-		/*
-		 * To be consistent, replace path and plan nodes in the
-		 * subplan-related lists. Free previous data to nuke any possibly lost
-		 * references.
-		 */
-		lc = list_nth_cell(root->glob->subplans, splan->plan_id - 1);
-		pfree(lc->ptr_value);
-		lc->ptr_value = plan;
-
-		final_rel->cheapest_total_path = subpath;
-#if PG_VERSION_NUM >= 170000
-		lc = list_nth_cell(root->glob->subpaths, splan->plan_id - 1);
-		lc->ptr_value = mpath;
-#endif
+		(void) keyed_lookup_subplan(ctx->root, splan);
 
 		/* Let's check next subplan */
 		return false;
