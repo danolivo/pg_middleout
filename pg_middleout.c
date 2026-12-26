@@ -841,6 +841,48 @@ contains_grouping_sets(const PlannerInfo *root)
 }
 
 /*
+ * subplan_costs
+ *		The costs core would give 'splan' if each of its calls ran 'plan' at
+ *		'run_startup' / 'run_total'.
+ *
+ * Memoize and KeyedLookup replace the plan of a SubPlan, and what one call
+ * costs then is no longer what the plan's own cost fields say: a Memoize
+ * rescan is mostly a cache hit, a KeyedLookup call runs only the upper part
+ * over the rows of one key. The caller works out the cost of one call; this
+ * wraps it the way cost_subplan() wraps a plain plan - the test expression,
+ * the fraction of the rows an EXISTS / ANY / ALL needs - so the result can be
+ * compared with the SubPlan's own costs.
+ *
+ * The SubPlan's cost fields themselves stay as build_subplan() set them, for
+ * the plan it had then. equal() compares them, and copies of the node live
+ * where the walk doesn't reach - in the pathkeys of a sort by the SubPlan's
+ * result, for one - so a copy with new costs would no longer match its twins
+ * when create_plan() looks for a sort key in the target list.
+ */
+void
+subplan_costs(SubPlan *splan, Plan *plan, Cost run_startup, Cost run_total,
+			  Cost *startup_cost, Cost *per_call_cost)
+{
+	SubPlan		tmp_splan;
+	Plan		tmp_plan;
+
+	/*
+	 * cost_subplan() reads the costs, row count, disabled-node count and node
+	 * tag of the plan, and the shape of the SubPlan. Work on copies so neither
+	 * changes.
+	 */
+	memcpy(&tmp_splan, splan, sizeof(SubPlan));
+	memcpy(&tmp_plan, plan, sizeof(Plan));
+	tmp_plan.startup_cost = run_startup;
+	tmp_plan.total_cost = Max(run_total, run_startup);
+
+	cost_subplan(NULL, &tmp_splan, &tmp_plan);
+
+	*startup_cost = tmp_splan.startup_cost;
+	*per_call_cost = tmp_splan.per_call_cost;
+}
+
+/*
  * Try to insert Memoize on top of the SubPlan's plan. Returns true if it was
  * inserted.
  */
@@ -862,6 +904,8 @@ memoize_subplan(PathWalkerCtx *ctx, SubPlan *splan)
 	List	   *saved_minmax_aggs = NIL;
 	PlannerInfo *proot;
 	RelOptInfo *final_rel;
+	Cost		rescan_startup_cost;
+	Cost		rescan_total_cost;
 
 	subroot = list_nth(root->glob->subroots, splan->plan_id - 1);
 	final_rel = fetch_upper_rel(subroot, UPPERREL_FINAL, NULL);
@@ -950,30 +994,18 @@ memoize_subplan(PathWalkerCtx *ctx, SubPlan *splan)
 									 &hash_operators, &binary_mode))
 		return false;
 
-	/* Build a memoized plan */
+	/* Build a memoized path and cost it */
 
 	mpath = create_memoize_path(subroot, subpath->parent, subpath,
 								param_exprs, hash_operators, false,
 								binary_mode, ctx->calls);
 
-	saved_minmax_aggs = subroot->minmax_aggs;
-	subroot->minmax_aggs = NIL;
-	subroot->grouping_map = NULL;
-
-	plan = create_plan(subroot, (Path *) mpath);
-
-	/* TODO: cover by assertion checking */
-	if (list_difference_ptr(saved_minmax_aggs, subroot->minmax_aggs) != NIL)
-		elog(PANIC, "Planning with memoization of the subplan does not correspond the original one");
+	cost_memoize_rescan(subroot->parent_root, mpath, splan->args,
+						&rescan_startup_cost, &rescan_total_cost);
 
 	if (!force_memoize_subplan)
 	{
-		Cost		rescan_startup_cost;
-		Cost		rescan_total_cost;
 		Cost		curcost;
-
-		cost_memoize_rescan(subroot->parent_root, mpath, splan->args,
-							&rescan_startup_cost, &rescan_total_cost);
 
 		/* Now, we have to do something close to fix_alternative_subplan */
 		curcost = splan->startup_cost + ctx->calls * splan->per_call_cost;
@@ -985,6 +1017,17 @@ memoize_subplan(PathWalkerCtx *ctx, SubPlan *splan)
 			/* No gain: refuse memoising, go forth */
 			return false;
 	}
+
+	/* Memoize wins: only now turn it into a plan */
+	saved_minmax_aggs = subroot->minmax_aggs;
+	subroot->minmax_aggs = NIL;
+	subroot->grouping_map = NULL;
+
+	plan = create_plan(subroot, (Path *) mpath);
+
+	/* TODO: cover by assertion checking */
+	if (list_difference_ptr(saved_minmax_aggs, subroot->minmax_aggs) != NIL)
+		elog(PANIC, "Planning with memoization of the subplan does not correspond the original one");
 
 	/*
 	 * To be consistent, replace path and plan nodes in the
@@ -1032,6 +1075,8 @@ memoize_subplan_walker(Node *node, void *context)
 		PathWalkerCtx *ctx = (PathWalkerCtx *) context;
 		Plan	   *plan = list_nth(ctx->root->glob->subplans,
 									splan->plan_id - 1);
+		Cost		startup_cost;
+		Cost		per_call_cost;
 
 		/* Already served by a KeyedLookup since an earlier visit */
 		if (keyed_lookup_done(splan))
@@ -1045,7 +1090,8 @@ memoize_subplan_walker(Node *node, void *context)
 		if (IsA(plan, Memoize) || (ctx->memoize && memoize_subplan(ctx, splan)))
 			return false;
 
-		(void) keyed_lookup_subplan(ctx->root, splan);
+		(void) keyed_lookup_subplan(ctx->root, splan, &startup_cost,
+									&per_call_cost);
 
 		/* Let's check next subplan */
 		return false;
