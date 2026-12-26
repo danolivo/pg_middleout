@@ -1614,6 +1614,20 @@ kl_begin(CustomScanState *node, EState *estate, int eflags)
 										   ALLOCSET_DEFAULT_SIZES);
 }
 
+/* Memory a bucket's row list takes: the header and, once moved out, the cells */
+static Size
+kl_list_space(List *list)
+{
+	Size		space;
+
+	if (list == NIL)
+		return 0;
+	space = GetMemoryChunkSpace(list);
+	if (list->elements != list->initial_elements)
+		space += GetMemoryChunkSpace(list->elements);
+	return space;
+}
+
 /* Is the key with this hash evicted to the fallback? */
 static inline bool
 kl_evicted(KeyedLookupState *kls, uint32 hash)
@@ -1626,7 +1640,7 @@ static Size
 kl_row_space(KeyedLookupState *kls, KLRow *row)
 {
 	Size		space = GetMemoryChunkSpace(row) +
-		GetMemoryChunkSpace(row->tuple) + sizeof(ListCell);
+		GetMemoryChunkSpace(row->tuple);
 	int			i;
 
 	for (i = 0; i < kls->nkeys; i++)
@@ -1683,8 +1697,8 @@ kl_evict_half(KeyedLookupState *kls)
 			}
 			pfree(row);
 		}
+		kls->mem_used -= kl_list_space(bucket->rows) + sizeof(KLBucket);
 		list_free(bucket->rows);
-		kls->mem_used -= sizeof(KLBucket);
 		hash_search(kls->table, &bucket->hash, HASH_REMOVE, NULL);
 	}
 }
@@ -1767,7 +1781,11 @@ kl_build(KeyedLookupState *kls)
 			bucket->rows = NIL;
 			kls->mem_used += sizeof(KLBucket);
 		}
+
+		/* The list may grow: count what it takes after the append */
+		kls->mem_used -= kl_list_space(bucket->rows);
 		bucket->rows = lappend(bucket->rows, row);
+		kls->mem_used += kl_list_space(bucket->rows);
 
 		MemoryContextSwitchTo(oldcxt);
 		kls->rows_stored += 1;

@@ -265,6 +265,36 @@ FROM (SELECT g, (SELECT count(*) FROM kl_big b WHERE b.k = g) AS n
 DROP FUNCTION kl_fallback_calls(text);
 DROP TABLE kl_big;
 
+-- After 32 halvings nothing may stay, not even a key whose hash is 0:
+-- hashtext('k10980173765') is 0x61C88647, which hash_combine() with the
+-- initial 0 turns into 0. All of its rows must be evicted, and both lookups
+-- must go to the fallback.
+CREATE TABLE kl_zero (k text, v text);
+INSERT INTO kl_zero
+  SELECT 'k10980173765', repeat('x', 50) FROM generate_series(1, 3000);
+ANALYZE kl_zero;
+CREATE FUNCTION kl_lookup_stats(query text) RETURNS text
+LANGUAGE plpgsql AS $$
+DECLARE
+  plan text;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) '
+          || query INTO plan;
+  RETURN concat_ws(', ',
+    'stored ' || substring(plan from '"Stored Rows": ([0-9]+)'),
+    'kept ' || substring(plan from '"Kept Hash Space": "([^"]+)"'),
+    'fallback calls ' || substring(plan from '"Fallback Calls": ([0-9]+)'));
+END;
+$$;
+SET pg_middleout.keyed_lookup_mem_limit = '64kB';
+SELECT kl_lookup_stats('SELECT v.g, (SELECT count(*) FROM kl_zero z WHERE z.k = v.g)
+                        FROM (VALUES (''k10980173765''), (''other'')) v(g)');
+SELECT v.g, (SELECT count(*) FROM kl_zero z WHERE z.k = v.g) AS n
+FROM (VALUES ('k10980173765'), ('other')) v(g);
+RESET pg_middleout.keyed_lookup_mem_limit;
+DROP FUNCTION kl_lookup_stats(text);
+DROP TABLE kl_zero;
+
 --
 -- With Memoize enabled, it goes first: KeyedLookup takes the SubPlans that
 -- Memoize refuses. Repeated keys get Memoize, unique ones KeyedLookup.
