@@ -1314,6 +1314,91 @@ kl_plan_fallback(PlannerInfo *root, Query *query, Bitmapset *params,
 }
 
 /*
+ * Collect the nodes on the way from 'plan' down to 'target', top first,
+ * 'target' itself excluded. Returns false if 'target' isn't below 'plan'.
+ */
+static bool
+kl_path_to(Plan *plan, Plan *target, List **path)
+{
+	if (plan == NULL)
+		return false;
+	if (plan == target)
+		return true;
+	*path = lappend(*path, plan);
+	if (kl_path_to(plan->lefttree, target, path) ||
+		kl_path_to(plan->righttree, target, path))
+		return true;
+	*path = list_delete_last(*path);
+	return false;
+}
+
+/*
+ * The costs of 'plan' once its node 'scan' costs 'new_startup' / 'new_total'
+ * instead of its own.
+ *
+ * The nodes above the scan of s have one input each. Going up from the
+ * scan, every node passes the change of its input's costs on: a node that
+ * reads its whole input before returning a row (Agg, Sort, ...) has its
+ * input's total cost in its startup cost; a node that reads only part of its
+ * input (Limit, ...) costs less than its input in total, and gets the same
+ * fraction of the new input's run cost; any other node adds its own work to
+ * its input's.
+ */
+static void
+kl_recost_upper(Plan *plan, Plan *scan, Cost new_startup, Cost new_total,
+				Cost *startup, Cost *total)
+{
+	List	   *path = NIL;
+	Cost		old_s = scan->startup_cost;
+	Cost		old_t = scan->total_cost;
+	Cost		new_s = new_startup;
+	Cost		new_t = new_total;
+	int			i;
+
+	if (!kl_path_to(plan, scan, &path))
+		elog(ERROR, "keyed lookup source scan is not in the plan");
+
+	for (i = list_length(path) - 1; i >= 0; i--)
+	{
+		Plan	   *node = (Plan *) list_nth(path, i);
+		Cost		s = node->startup_cost;
+		Cost		t = node->total_cost;
+		Cost		ns;
+		Cost		nt;
+
+		if (t < old_t)
+		{
+			double		frac = 1.0;
+
+			if (old_t > old_s)
+				frac = Max(Min((t - s) / (old_t - old_s), 1.0), 0.0);
+			ns = s - old_s + new_s;
+			nt = ns + frac * (new_t - new_s);
+		}
+		else if (s >= old_t)
+		{
+			ns = s - old_t + new_t;
+			nt = t - old_t + new_t;
+		}
+		else
+		{
+			ns = s - old_s + new_s;
+			nt = t - old_t + new_t;
+		}
+		ns = Max(ns, 0.0);
+		nt = Max(nt, ns);
+
+		old_s = s;
+		old_t = t;
+		new_s = ns;
+		new_t = nt;
+	}
+
+	*startup = new_s;
+	*total = new_t;
+}
+
+/*
  * The share of the hash space the build is expected to evict to stay under
  * keyed_lookup_mem_limit, for 'rows' rows of 'width' bytes with 'nkeys' keys:
  * 0, 1/2, 3/4, ... A row takes its minimal tuple, its KLRow with the key
@@ -1427,10 +1512,6 @@ kl_try_subplan(PlannerInfo *root, SubPlan *splan, double calls,
 	List	   *scan_tlist = NIL;
 	int			nsubplans;
 	double		tuple_fraction;
-	Cost		top_startup;
-	Cost		top_total;
-	Cost		scan_startup;
-	Cost		scan_total;
 	Cost		build_cost;
 	Cost		lookup_startup;
 	Cost		lookup_total;
@@ -1539,15 +1620,6 @@ kl_try_subplan(PlannerInfo *root, SubPlan *splan, double calls,
 		return false;
 	scan = (SubqueryScan *) *scanp;
 
-	/*
-	 * The plan's costs describe one execution over all rows of s. Keep them
-	 * to work out what a call costs once the scan is a lookup.
-	 */
-	top_startup = plan->startup_cost;
-	top_total = plan->total_cost;
-	scan_startup = scan->scan.plan.startup_cost;
-	scan_total = scan->scan.plan.total_cost;
-
 	foreach(lc, scan->scan.plan.qual)
 	{
 		Node	   *clause = (Node *) lfirst(lc);
@@ -1585,18 +1657,11 @@ kl_try_subplan(PlannerInfo *root, SubPlan *splan, double calls,
 		 qual_cost.per_tuple);
 
 	/*
-	 * One call runs the upper part over the rows of one key: the plan
-	 * without the scan of s and the parameter filter over all its rows, plus
-	 * the lookup. A node above that reads its whole input before returning a
-	 * row (Agg, Sort) has the scan's total cost in its startup cost; others
-	 * only its startup cost.
+	 * One call runs the upper part over the rows of one key: the plan with
+	 * the scan of s and its parameter filter replaced by the lookup.
 	 */
-	run_total = top_total - scan_total + lookup_total;
-	if (top_startup >= scan_total)
-		run_startup = top_startup - scan_total + lookup_total;
-	else
-		run_startup = top_startup - scan_startup + lookup_startup;
-	run_startup = Max(run_startup, 0.0);
+	kl_recost_upper(plan, (Plan *) scan, lookup_startup, lookup_total,
+					&run_startup, &run_total);
 
 	subplan_costs(splan, plan, run_startup, run_total,
 				  &sp_startup_cost, &sp_per_call_cost);

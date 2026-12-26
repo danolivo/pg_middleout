@@ -117,6 +117,41 @@ FROM klc_uniq o;
                                          Index Cond: (k = o.k)
 (18 rows)
 
+-- A LIMIT above the scan: the plain SubPlan stops at the first row of its
+-- key, and a KeyedLookup call costs only its share of a lookup. Repeated keys
+-- and an early stop leave Memoize ahead; with ORDER BY every call reads all
+-- rows of its key, KeyedLookup.
+EXPLAIN (COSTS OFF)
+SELECT o.id, (SELECT i.v FROM klc_noix i WHERE i.k = o.k LIMIT 1) FROM klc_dup o;
+                 QUERY PLAN                 
+--------------------------------------------
+ Seq Scan on klc_dup o
+   SubPlan expr_1
+     ->  Memoize
+           Cache Key: o.k
+           Cache Mode: binary
+           ->  Limit
+                 ->  Seq Scan on klc_noix i
+                       Filter: (k = o.k)
+(8 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT o.id, (SELECT i.v FROM klc_noix i WHERE i.k = o.k ORDER BY i.v LIMIT 1)
+FROM klc_uniq o;
+                     QUERY PLAN                     
+----------------------------------------------------
+ Seq Scan on klc_uniq o
+   SubPlan expr_1
+     ->  Limit
+           ->  Sort
+                 Sort Key: kl_col1
+                 ->  Custom Scan (KeyedLookup)
+                       Lookup Key: kl_key1 = o.k
+                       ->  Seq Scan on klc_noix i
+                       ->  Seq Scan on klc_noix i_1
+                             Filter: (k = o.k)
+(10 rows)
+
 -- The same result either way
 SELECT sum(x) FROM (
   SELECT (SELECT sum(i.v) FROM klc_noix i WHERE i.k = o.k) x FROM klc_dup o) t;

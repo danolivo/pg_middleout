@@ -60,6 +60,16 @@ SELECT o.id, (SELECT sum(f.v) FROM klc_dim d JOIN klc_fact f ON f.did = d.id
               WHERE d.k = o.k)
 FROM klc_uniq o;
 
+-- A LIMIT above the scan: the plain SubPlan stops at the first row of its
+-- key, and a KeyedLookup call costs only its share of a lookup. Repeated keys
+-- and an early stop leave Memoize ahead; with ORDER BY every call reads all
+-- rows of its key, KeyedLookup.
+EXPLAIN (COSTS OFF)
+SELECT o.id, (SELECT i.v FROM klc_noix i WHERE i.k = o.k LIMIT 1) FROM klc_dup o;
+EXPLAIN (COSTS OFF)
+SELECT o.id, (SELECT i.v FROM klc_noix i WHERE i.k = o.k ORDER BY i.v LIMIT 1)
+FROM klc_uniq o;
+
 -- The same result either way
 SELECT sum(x) FROM (
   SELECT (SELECT sum(i.v) FROM klc_noix i WHERE i.k = o.k) x FROM klc_dup o) t;
