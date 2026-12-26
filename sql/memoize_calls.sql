@@ -60,6 +60,14 @@ EXPLAIN (COSTS OFF)
 SELECT l.pid % 10, sum((SELECT p.kind FROM parts p WHERE p.id = l.pid)) AS s
 FROM lines l GROUP BY 1 ORDER BY 2;
 
+-- The direct argument of an ordered-set aggregate runs once per group: ten
+-- calls, ten keys, no Memoize.
+EXPLAIN (COSTS OFF)
+SELECT l.pid % 10 AS g,
+       percentile_disc((SELECT p.kind / 10.0 FROM parts p WHERE p.id = l.pid % 10 + 1))
+         WITHIN GROUP (ORDER BY l.qty)
+FROM lines l GROUP BY l.pid % 10;
+
 -- Memoization must not change the result
 SELECT sum(l.qty) FROM parts p JOIN lines l ON l.pid = p.id
 WHERE p.kind = 1

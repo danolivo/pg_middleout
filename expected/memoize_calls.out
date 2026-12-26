@@ -139,6 +139,25 @@ FROM lines l GROUP BY 1 ORDER BY 2;
                        Index Cond: (id = l.pid)
 (13 rows)
 
+-- The direct argument of an ordered-set aggregate runs once per group: ten
+-- calls, ten keys, no Memoize.
+EXPLAIN (COSTS OFF)
+SELECT l.pid % 10 AS g,
+       percentile_disc((SELECT p.kind / 10.0 FROM parts p WHERE p.id = l.pid % 10 + 1))
+         WITHIN GROUP (ORDER BY l.qty)
+FROM lines l GROUP BY l.pid % 10;
+                    QUERY PLAN                     
+---------------------------------------------------
+ GroupAggregate
+   Group Key: ((l.pid % 10))
+   ->  Sort
+         Sort Key: ((l.pid % 10))
+         ->  Seq Scan on lines l
+   SubPlan expr_1
+     ->  Index Scan using parts_pkey on parts p
+           Index Cond: (id = (((l.pid % 10)) + 1))
+(8 rows)
+
 -- Memoization must not change the result
 SELECT sum(l.qty) FROM parts p JOIN lines l ON l.pid = p.id
 WHERE p.kind = 1

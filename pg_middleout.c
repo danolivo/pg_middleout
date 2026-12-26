@@ -99,6 +99,8 @@ static void upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
  * agg_input_calls	how many times the arguments of an aggregate of the path
  *					node being probed are evaluated: its input rows. 0 if the
  *					node doesn't aggregate.
+ * agg_output_calls	how many times the direct arguments of an ordered-set
+ *					aggregate of that node are evaluated: its groups.
  * parallel			whether the path node being visited is below a Gather, so
  *					runs in several processes.
  */
@@ -110,6 +112,7 @@ typedef struct PathWalkerCtx
 	List	   *visited_targets;
 	bool		memoize;
 	double		agg_input_calls;
+	double		agg_output_calls;
 	bool		parallel;
 }			PathWalkerCtx;
 
@@ -1196,19 +1199,28 @@ memoize_subplan_walker(Node *node, void *context)
 	else if (IsA(node, Aggref))
 	{
 		PathWalkerCtx *ctx = (PathWalkerCtx *) context;
+		Aggref	   *aggref = (Aggref *) node;
 		double		saved_calls = ctx->calls;
 		bool		result;
 
 		/*
 		 * The arguments of an aggregate are evaluated by its Agg node, once
-		 * per input row. Above the Agg, the Aggref only stands for the
-		 * result: leave what is inside to the visit of the Agg node.
+		 * per input row; the direct arguments of an ordered-set aggregate
+		 * once per group, when the group is finalized. Above the Agg, the
+		 * Aggref only stands for the result: leave what is inside to the
+		 * visit of the Agg node.
 		 */
 		if (ctx->agg_input_calls <= 0)
 			return false;
 
+		ctx->calls = ctx->agg_output_calls;
+		result = memoize_subplan_walker((Node *) aggref->aggdirectargs, context);
 		ctx->calls = ctx->agg_input_calls;
-		result = expression_tree_walker(node, memoize_subplan_walker, context);
+		if (!result)
+			result = memoize_subplan_walker((Node *) aggref->args, context) ||
+				memoize_subplan_walker((Node *) aggref->aggorder, context) ||
+				memoize_subplan_walker((Node *) aggref->aggdistinct, context) ||
+				memoize_subplan_walker((Node *) aggref->aggfilter, context);
 		ctx->calls = saved_calls;
 		return result;
 	}
@@ -1319,9 +1331,11 @@ subplan_hunter_path_walker(Node *node, void *context)
 	/*
 	 * The arguments and FILTER of an aggregate are evaluated for every input
 	 * row of the node, not for every row it emits: a SubPlan in
-	 * sum((SELECT ...)) runs once per row below the Aggregate.
+	 * sum((SELECT ...)) runs once per row below the Aggregate. The direct
+	 * arguments of an ordered-set aggregate run once per group.
 	 */
 	ctx->agg_input_calls = 0.0;
+	ctx->agg_output_calls = clamp_row_est(pathnode->rows * ctx->loops);
 	if (IsA(pathnode, AggPath))
 		ctx->agg_input_calls =
 			clamp_row_est(((AggPath *) pathnode)->subpath->rows * ctx->loops);
@@ -1508,6 +1522,7 @@ upper_paths_hook(PlannerInfo *root, UpperRelationKind stage,
 	ctx.visited_targets = NIL;
 	ctx.memoize = memoize;
 	ctx.agg_input_calls = 0.0;
+	ctx.agg_output_calls = 0.0;
 	ctx.parallel = false;
 	subplan_hunter_path_walker((Node *) output_rel->cheapest_total_path,
 							   (void *) &ctx);
