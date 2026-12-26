@@ -1,6 +1,7 @@
 --
--- KeyedLookup: a correlated SubPlan is decorrelated, executed once and hashed
--- by its correlation keys.
+-- KeyedLookup: the scan/join part of a correlated subquery is executed once
+-- and hashed by its correlation keys; the rest of the subquery runs per call
+-- over the rows of the requested key.
 --
 -- Each explained case is followed by the executed one, as in the other tests.
 --
@@ -22,22 +23,17 @@ ANALYZE kl_posts, kl_comments;
 EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id) AS n
 FROM kl_posts p ORDER BY p.id;
-                      QUERY PLAN                       
--------------------------------------------------------
+                     QUERY PLAN                      
+-----------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
          SubPlan expr_1
-           ->  Custom Scan (KeyedLookup)
-                 Lookup Key: p.id
-                 Miss Result: evaluate subplan once
-                 ->  HashAggregate
-                       Group Key: c_1.postid
-                       ->  Seq Scan on kl_comments c_1
-                 ->  Aggregate
+           ->  Aggregate
+                 ->  Custom Scan (KeyedLookup)
+                       Lookup Key: kl_key1 = p.id
                        ->  Seq Scan on kl_comments c
-                             Filter: (postid = p.id)
-(13 rows)
+(8 rows)
 
 SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id) AS n
 FROM kl_posts p ORDER BY p.id;
@@ -58,49 +54,40 @@ FROM kl_posts p ORDER BY p.id;
     | 0
 (13 rows)
 
--- The original plan runs once, for the first miss
+-- The source runs once
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
 SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id) AS n
 FROM kl_posts p;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
  Seq Scan on kl_posts p (actual rows=13.00 loops=1)
    SubPlan expr_1
-     ->  Custom Scan (KeyedLookup) (actual rows=1.00 loops=13)
-           Lookup Key: p.id
-           Miss Result: evaluate subplan once
-           Stored Rows: 8
-           Hits: 7
-           Misses: 6
-           ->  HashAggregate (actual rows=9.00 loops=1)
-                 Group Key: c_1.postid
-                 Batches: 1  Memory Usage: 32kB
-                 ->  Seq Scan on kl_comments c_1 (actual rows=41.00 loops=1)
-           ->  Aggregate (actual rows=1.00 loops=1)
-                 ->  Seq Scan on kl_comments c (actual rows=0.00 loops=1)
-                       Filter: (postid = p.id)
-                       Rows Removed by Filter: 41
-(16 rows)
+     ->  Aggregate (actual rows=1.00 loops=13)
+           ->  Custom Scan (KeyedLookup) (actual rows=2.69 loops=13)
+                 Lookup Key: kl_key1 = p.id
+                 Stored Rows: 40
+                 Hits: 7
+                 Misses: 6
+                 ->  Seq Scan on kl_comments c (actual rows=41.00 loops=1)
+(9 rows)
 
 -- A grouped subquery has no row for a missing key
 EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT sum(c.id) FROM kl_comments c WHERE c.postid = p.id
               GROUP BY c.postid) AS s
 FROM kl_posts p ORDER BY p.id;
-                        QUERY PLAN                         
------------------------------------------------------------
+                     QUERY PLAN                      
+-----------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
          SubPlan expr_1
-           ->  Custom Scan (KeyedLookup)
-                 Lookup Key: p.id
-                 Miss Result: empty
-                 ->  Subquery Scan on keyed_lookup
-                       ->  HashAggregate
-                             Group Key: c.postid
-                             ->  Seq Scan on kl_comments c
-(11 rows)
+           ->  HashAggregate
+                 Group Key: kl_col2
+                 ->  Custom Scan (KeyedLookup)
+                       Lookup Key: kl_key1 = p.id
+                       ->  Seq Scan on kl_comments c
+(9 rows)
 
 SELECT p.id, (SELECT sum(c.id) FROM kl_comments c WHERE c.postid = p.id
               GROUP BY c.postid) AS s
@@ -133,10 +120,9 @@ FROM kl_posts p ORDER BY p.id;
    ->  Seq Scan on kl_posts p
          SubPlan expr_1
            ->  Custom Scan (KeyedLookup)
-                 Lookup Key: p.id
-                 Miss Result: empty
+                 Lookup Key: kl_key1 = p.id
                  ->  Seq Scan on kl_comments c
-(8 rows)
+(7 rows)
 
 SELECT p.id, (SELECT c.tag FROM kl_comments c WHERE c.id = p.id) AS ctag
 FROM kl_posts p ORDER BY p.id;
@@ -197,16 +183,14 @@ ORDER BY p.id;
    ->  Seq Scan on kl_posts p
          Filter: (EXISTS(SubPlan exists_1) OR (owner = 0))
          SubPlan exists_1
-           ->  Custom Scan (KeyedLookup)
-                 Lookup Key: p.id
-                 Miss Result: empty
-                 ->  Subquery Scan on keyed_lookup
-                       ->  HashAggregate
-                             Group Key: c.tag, c.postid
-                             Filter: (count(*) > 2)
-                             ->  Seq Scan on kl_comments c
-                                   Filter: (id > 20)
-(14 rows)
+           ->  HashAggregate
+                 Group Key: kl_col1
+                 Filter: (count(*) > 2)
+                 ->  Custom Scan (KeyedLookup)
+                       Lookup Key: kl_key1 = p.id
+                       ->  Seq Scan on kl_comments c
+                             Filter: (id > 20)
+(12 rows)
 
 SELECT p.id FROM kl_posts p
 WHERE EXISTS (SELECT 1 FROM kl_comments c WHERE c.postid = p.id AND c.id > 20
@@ -238,10 +222,9 @@ ORDER BY p.id;
          Filter: ((ANY (score = (SubPlan any_1).col1)) OR (id = 1))
          SubPlan any_1
            ->  Custom Scan (KeyedLookup)
-                 Lookup Key: p.owner
-                 Miss Result: empty
+                 Lookup Key: kl_key1 = p.owner
                  ->  Seq Scan on kl_comments c
-(9 rows)
+(8 rows)
 
 SELECT p.id FROM kl_posts p
 WHERE p.score IN (SELECT c.id FROM kl_comments c WHERE c.postid = p.owner)
@@ -265,13 +248,12 @@ FROM kl_posts p ORDER BY p.id;
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
          SubPlan array_1
-           ->  Custom Scan (KeyedLookup)
-                 Lookup Key: p.id
-                 Miss Result: empty
-                 ->  Sort
-                       Sort Key: c.id DESC
+           ->  Sort
+                 Sort Key: kl_col1 DESC
+                 ->  Custom Scan (KeyedLookup)
+                       Lookup Key: kl_key1 = p.id
                        ->  Seq Scan on kl_comments c
-(10 rows)
+(9 rows)
 
 SELECT p.id, ARRAY(SELECT c.id FROM kl_comments c WHERE c.postid = p.id
                    ORDER BY c.id DESC) AS ids
@@ -298,23 +280,18 @@ EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT count(*) FROM kl_comments c
               WHERE c.postid = p.id AND c.id % 4 = p.owner AND c.id > 5) AS n
 FROM kl_posts p ORDER BY p.id;
-                                         QUERY PLAN                                          
----------------------------------------------------------------------------------------------
+                             QUERY PLAN                              
+---------------------------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
          SubPlan expr_1
-           ->  Custom Scan (KeyedLookup)
-                 Lookup Key: p.id, p.owner
-                 Miss Result: evaluate subplan once
-                 ->  HashAggregate
-                       Group Key: c_1.postid, (c_1.id % 4)
-                       ->  Seq Scan on kl_comments c_1
-                             Filter: (id > 5)
-                 ->  Aggregate
+           ->  Aggregate
+                 ->  Custom Scan (KeyedLookup)
+                       Lookup Key: kl_key1 = p.id, kl_key2 = p.owner
                        ->  Seq Scan on kl_comments c
-                             Filter: ((id > 5) AND (postid = p.id) AND ((id % 4) = p.owner))
-(14 rows)
+                             Filter: (id > 5)
+(9 rows)
 
 SELECT p.id, (SELECT count(*) FROM kl_comments c
               WHERE c.postid = p.id AND c.id % 4 = p.owner AND c.id > 5) AS n
@@ -340,22 +317,17 @@ FROM kl_posts p ORDER BY p.id;
 EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT max(c.id) FROM kl_comments c WHERE c.bigpost = p.id) AS m
 FROM kl_posts p ORDER BY p.id;
-                      QUERY PLAN                       
--------------------------------------------------------
+                     QUERY PLAN                      
+-----------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
          SubPlan expr_1
-           ->  Custom Scan (KeyedLookup)
-                 Lookup Key: p.id
-                 Miss Result: evaluate subplan once
-                 ->  HashAggregate
-                       Group Key: c_1.bigpost
-                       ->  Seq Scan on kl_comments c_1
-                 ->  Aggregate
+           ->  Aggregate
+                 ->  Custom Scan (KeyedLookup)
+                       Lookup Key: kl_key1 = p.id
                        ->  Seq Scan on kl_comments c
-                             Filter: (bigpost = p.id)
-(13 rows)
+(8 rows)
 
 SELECT p.id, (SELECT max(c.id) FROM kl_comments c WHERE c.bigpost = p.id) AS m
 FROM kl_posts p ORDER BY p.id;
@@ -387,38 +359,270 @@ FROM kl_posts p GROUP BY p.tag ORDER BY p.tag;
      |  0
 (4 rows)
 
--- A sublink inside the decorrelated query gets a later plan_id
+-- The upper part runs per call, so what it computes for other keys doesn't
+-- matter: a NULL object key and a float overflow live in groups nobody asks
+-- for.
+INSERT INTO kl_comments VALUES (200, 50, 50, NULL), (201, 51, 51, 'x');
+SELECT p.id, (SELECT json_object_agg(c.tag, c.id) FROM kl_comments c
+              WHERE c.postid = p.id) AS j
+FROM kl_posts p WHERE p.id < 3 ORDER BY p.id;
+ id |                            j                             
+----+----------------------------------------------------------
+  1 | { "t1" : 1, "t1" : 9, "t1" : 17, "t1" : 25, "t1" : 33 }
+  2 | { "t0" : 2, "t0" : 10, "t0" : 18, "t0" : 26, "t0" : 34 }
+(2 rows)
+
+CREATE TABLE kl_floats (k int, v float8);
+INSERT INTO kl_floats VALUES (1, 1.0), (2, 1e308), (2, 1e308);
+EXPLAIN (COSTS OFF)
+SELECT k, (SELECT sum(f.v) FROM kl_floats f WHERE f.k = o.k) AS s
+FROM (VALUES (1), (3)) o(k);
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Values Scan on "*VALUES*"
+   SubPlan expr_1
+     ->  Aggregate
+           ->  Custom Scan (KeyedLookup)
+                 Lookup Key: kl_key1 = "*VALUES*".column1
+                 ->  Seq Scan on kl_floats f
+(6 rows)
+
+SELECT k, (SELECT sum(f.v) FROM kl_floats f WHERE f.k = o.k) AS s
+FROM (VALUES (1), (3)) o(k);
+ k | s 
+---+---
+ 1 | 1
+ 3 |  
+(2 rows)
+
+DROP TABLE kl_floats;
+DELETE FROM kl_comments WHERE id IN (200, 201);
+-- The parent's FROM item is a CTE the planner pulls up: the outer operand
+-- becomes an expression over the parent's columns
+EXPLAIN (COSTS OFF)
+WITH rp AS (SELECT id + 1 AS next, owner FROM kl_posts)
+SELECT rp.next, (SELECT count(*) FROM kl_comments c WHERE c.postid = rp.next)
+FROM rp ORDER BY 1;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Sort
+   Sort Key: ((kl_posts.id + 1))
+   ->  Seq Scan on kl_posts
+         SubPlan expr_1
+           ->  Aggregate
+                 ->  Custom Scan (KeyedLookup)
+                       Lookup Key: kl_key1 = (kl_posts.id + 1)
+                       ->  Seq Scan on kl_comments c
+(8 rows)
+
+WITH rp AS (SELECT id + 1 AS next, owner FROM kl_posts)
+SELECT rp.next, (SELECT count(*) FROM kl_comments c WHERE c.postid = rp.next)
+FROM rp ORDER BY 1;
+ next | count 
+------+-------
+    2 |     5
+    3 |     5
+    4 |     5
+    5 |     5
+    6 |     5
+    7 |     5
+    8 |     0
+    9 |     0
+   10 |     0
+   11 |     0
+   12 |     0
+   13 |     0
+      |     0
+(13 rows)
+
+-- The upper part may reference the parent
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT count(*) FILTER (WHERE c.id > p.score * 5)
+              FROM kl_comments c WHERE c.postid = p.id) AS n
+FROM kl_posts p ORDER BY p.id;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Sort
+   Sort Key: p.id
+   ->  Seq Scan on kl_posts p
+         SubPlan expr_1
+           ->  Aggregate
+                 ->  Custom Scan (KeyedLookup)
+                       Lookup Key: kl_key1 = p.id
+                       ->  Seq Scan on kl_comments c
+(8 rows)
+
+SELECT p.id, (SELECT count(*) FILTER (WHERE c.id > p.score * 5)
+              FROM kl_comments c WHERE c.postid = p.id) AS n
+FROM kl_posts p ORDER BY p.id;
+ id | n 
+----+---
+  1 | 4
+  2 | 3
+  3 | 3
+  4 | 2
+  5 | 5
+  6 | 5
+  7 | 4
+  8 | 0
+  9 | 0
+ 10 | 0
+ 11 | 0
+ 12 | 0
+    | 0
+(13 rows)
+
+-- LIMIT, DISTINCT, window functions and SRFs work per key
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT c.id FROM kl_comments c WHERE c.postid = p.id
+              ORDER BY c.id LIMIT 1 OFFSET 1) AS second
+FROM kl_posts p ORDER BY p.id;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Sort
+   Sort Key: p.id
+   ->  Seq Scan on kl_posts p
+         SubPlan expr_1
+           ->  Limit
+                 ->  Sort
+                       Sort Key: kl_col1
+                       ->  Custom Scan (KeyedLookup)
+                             Lookup Key: kl_key1 = p.id
+                             ->  Seq Scan on kl_comments c
+(10 rows)
+
+SELECT p.id, (SELECT c.id FROM kl_comments c WHERE c.postid = p.id
+              ORDER BY c.id LIMIT 1 OFFSET 1) AS second
+FROM kl_posts p ORDER BY p.id;
+ id | second 
+----+--------
+  1 |      9
+  2 |     10
+  3 |     11
+  4 |     12
+  5 |     13
+  6 |     14
+  7 |     15
+  8 |       
+  9 |       
+ 10 |       
+ 11 |       
+ 12 |       
+    |       
+(13 rows)
+
+SELECT p.id, ARRAY(SELECT DISTINCT c.tag FROM kl_comments c
+                   WHERE c.postid = p.owner ORDER BY 1) AS tags
+FROM kl_posts p WHERE p.id < 5 ORDER BY p.id;
+ id | tags 
+----+------
+  1 | {t1}
+  2 | {t0}
+  3 | {t1}
+  4 | {t0}
+(4 rows)
+
+SELECT p.id, ARRAY(SELECT row_number() OVER (ORDER BY c.id DESC)
+                   FROM kl_comments c WHERE c.postid = p.id
+                   ORDER BY c.id) AS rn
+FROM kl_posts p WHERE p.id < 3 ORDER BY p.id;
+ id |     rn      
+----+-------------
+  1 | {5,4,3,2,1}
+  2 | {5,4,3,2,1}
+(2 rows)
+
+SELECT p.id, ARRAY(SELECT generate_series(1, c.id % 3) FROM kl_comments c
+                   WHERE c.postid = p.id ORDER BY 1) AS srf
+FROM kl_posts p WHERE p.id < 3 ORDER BY p.id;
+ id |      srf      
+----+---------------
+  1 | {1,1,1,2}
+  2 | {1,1,1,1,2,2}
+(2 rows)
+
+-- A plain aggregate with HAVING: no row for a key whose group is rejected
+EXPLAIN (COSTS OFF)
+SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id
+              HAVING count(*) < 5) AS n
+FROM kl_posts p ORDER BY p.id;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Sort
+   Sort Key: p.id
+   ->  Seq Scan on kl_posts p
+         SubPlan expr_1
+           ->  Aggregate
+                 Filter: (count(*) < 5)
+                 ->  Custom Scan (KeyedLookup)
+                       Lookup Key: kl_key1 = p.id
+                       ->  Seq Scan on kl_comments c
+(9 rows)
+
+SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id
+              HAVING count(*) < 5) AS n
+FROM kl_posts p ORDER BY p.id;
+ id | n 
+----+---
+  1 |  
+  2 |  
+  3 |  
+  4 |  
+  5 |  
+  6 |  
+  7 |  
+  8 | 0
+  9 | 0
+ 10 | 0
+ 11 | 0
+ 12 | 0
+    | 0
+(13 rows)
+
+-- The target list is computed for the rows of the requested key only
+SELECT p.id, (SELECT c.id + 1 FROM kl_comments c WHERE c.id = p.id) AS next
+FROM kl_posts p ORDER BY p.id;
+ id | next 
+----+------
+  1 |    2
+  2 |    3
+  3 |    4
+  4 |    5
+  5 |    6
+  6 |    7
+  7 |    8
+  8 |    9
+  9 |   10
+ 10 |   11
+ 11 |   12
+ 12 |   13
+    |     
+(13 rows)
+
+--
+-- Not applied
+--
+-- A sublink inside the subquery would become a subplan with a later plan_id
 EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT count(*) FROM kl_comments c
               WHERE c.postid = p.id
                 AND c.id IN (SELECT id FROM kl_posts WHERE score = 1)) AS n
 FROM kl_posts p ORDER BY p.id;
-                              QUERY PLAN                               
------------------------------------------------------------------------
+                      QUERY PLAN                       
+-------------------------------------------------------
  Sort
    Sort Key: p.id
    ->  Seq Scan on kl_posts p
          SubPlan expr_1
-           ->  Custom Scan (KeyedLookup)
-                 Lookup Key: p.id
-                 Miss Result: evaluate subplan once
-                 ->  HashAggregate
-                       Group Key: c_1.postid
-                       ->  Hash Semi Join
-                             Hash Cond: (c_1.id = kl_posts_1.id)
-                             ->  Seq Scan on kl_comments c_1
-                             ->  Hash
-                                   ->  Seq Scan on kl_posts kl_posts_1
-                                         Filter: (score = 1)
-                 ->  Aggregate
-                       ->  Hash Semi Join
-                             Hash Cond: (c.id = kl_posts.id)
-                             ->  Seq Scan on kl_comments c
-                                   Filter: (postid = p.id)
-                             ->  Hash
-                                   ->  Seq Scan on kl_posts
-                                         Filter: (score = 1)
-(23 rows)
+           ->  Aggregate
+                 ->  Hash Semi Join
+                       Hash Cond: (c.id = kl_posts.id)
+                       ->  Seq Scan on kl_comments c
+                             Filter: (postid = p.id)
+                       ->  Hash
+                             ->  Seq Scan on kl_posts
+                                   Filter: (score = 1)
+(12 rows)
 
 SELECT p.id, (SELECT count(*) FROM kl_comments c
               WHERE c.postid = p.id
@@ -441,9 +645,6 @@ FROM kl_posts p ORDER BY p.id;
     | 0
 (13 rows)
 
---
--- Not applied
---
 -- Correlation by inequality
 EXPLAIN (COSTS OFF)
 SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid < p.id)
@@ -456,22 +657,6 @@ FROM kl_posts p;
            ->  Seq Scan on kl_comments c
                  Filter: (postid < p.id)
 (5 rows)
-
--- LIMIT works across keys
-EXPLAIN (COSTS OFF)
-SELECT p.id, (SELECT c.id FROM kl_comments c WHERE c.postid = p.id
-              ORDER BY c.id LIMIT 1)
-FROM kl_posts p;
-                  QUERY PLAN                   
------------------------------------------------
- Seq Scan on kl_posts p
-   SubPlan expr_1
-     ->  Limit
-           ->  Sort
-                 Sort Key: c.id
-                 ->  Seq Scan on kl_comments c
-                       Filter: (postid = p.id)
-(7 rows)
 
 -- Volatile functions
 EXPLAIN (COSTS OFF)
@@ -486,33 +671,6 @@ FROM kl_posts p;
            ->  Seq Scan on kl_comments c
                  Filter: ((postid = p.id) AND (random() >= '0'::double precision))
 (5 rows)
-
--- The target list could fail for rows of other keys (int4pl can overflow)
-EXPLAIN (COSTS OFF)
-SELECT p.id, (SELECT c.id + 1 FROM kl_comments c WHERE c.id = p.id)
-FROM kl_posts p;
-            QUERY PLAN             
------------------------------------
- Seq Scan on kl_posts p
-   SubPlan expr_1
-     ->  Seq Scan on kl_comments c
-           Filter: (id = p.id)
-(4 rows)
-
--- HAVING over a plain aggregate: a rejected group is not a missing key
-EXPLAIN (COSTS OFF)
-SELECT p.id, (SELECT count(*) FROM kl_comments c WHERE c.postid = p.id
-              HAVING count(*) < 5)
-FROM kl_posts p;
-               QUERY PLAN                
------------------------------------------
- Seq Scan on kl_posts p
-   SubPlan expr_1
-     ->  Aggregate
-           Filter: (count(*) < 5)
-           ->  Seq Scan on kl_comments c
-                 Filter: (postid = p.id)
-(6 rows)
 
 -- References to the grandparent query
 EXPLAIN (COSTS OFF)

@@ -23,7 +23,7 @@
 /* keyed_lookup.c */
 extern void keyed_lookup_init(void);
 extern bool keyed_lookup_enabled(void);
-extern bool is_keyed_lookup_plan(Plan *plan);
+extern bool keyed_lookup_done(SubPlan *splan);
 extern bool keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan);
 
 #endif							/* PG_MIDDLEOUT_H */

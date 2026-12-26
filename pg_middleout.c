@@ -879,9 +879,8 @@ memoize_subplan_walker(Node *node, void *context)
 		PlannerInfo *proot;
 		RelOptInfo *final_rel;
 
-		/* Already replaced by a KeyedLookup on an earlier visit */
-		if (is_keyed_lookup_plan(list_nth(root->glob->subplans,
-										  splan->plan_id - 1)))
+		/* Already served by a KeyedLookup since an earlier visit */
+		if (keyed_lookup_done(splan))
 			return false;
 
 		/* KeyedLookup, when forced, takes precedence over Memoize */
