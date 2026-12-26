@@ -196,6 +196,8 @@ typedef struct KeyedLookupState
 	PlanState  *source;
 
 	MemoryContext tablecxt;
+	MemoryContext buildcxt;		/* reset for every source row */
+	MemoryContext lookupcxt;	/* reset for every lookup */
 	HTAB	   *table;
 	bool		built;
 
@@ -1248,6 +1250,13 @@ keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan)
 	best_path = final_rel->cheapest_total_path;
 	plan = create_plan(newroot, best_path);
 
+	/*
+	 * create_plan() can add subplans too: the InitPlans of a min/max
+	 * aggregate in a FROM subquery. Check again.
+	 */
+	if (list_length(glob->subplans) != nsubplans)
+		return false;
+
 	/* The SubPlan reads the output by position; keep its shape */
 	if (splan->subLinkType != EXISTS_SUBLINK)
 	{
@@ -1436,6 +1445,20 @@ kl_begin(CustomScanState *node, EState *estate, int eflags)
 	kls->tablecxt = AllocSetContextCreate(CurrentMemoryContext,
 										  "KeyedLookup",
 										  ALLOCSET_DEFAULT_SIZES);
+
+	/*
+	 * The SubPlan runs this node in the per-query context, so anything that
+	 * computing keys, hashing or comparing allocates (a computed outer key,
+	 * a detoasted value) needs a context of its own to be freed in. The
+	 * outer key values must survive the scan of a bucket, which spans
+	 * several calls, so the per-tuple context won't do for the lookup.
+	 */
+	kls->buildcxt = AllocSetContextCreate(CurrentMemoryContext,
+										  "KeyedLookup build",
+										  ALLOCSET_DEFAULT_SIZES);
+	kls->lookupcxt = AllocSetContextCreate(CurrentMemoryContext,
+										   "KeyedLookup lookup",
+										   ALLOCSET_DEFAULT_SIZES);
 }
 
 /* Run the source plan to completion and hash its rows */
@@ -1469,6 +1492,9 @@ kl_build(KeyedLookupState *kls)
 		if (TupIsNull(slot))
 			break;
 		slot_getallattrs(slot);
+
+		MemoryContextReset(kls->buildcxt);
+		oldcxt = MemoryContextSwitchTo(kls->buildcxt);
 		if (slot->tts_tupleDescriptor->natts != natts)
 			elog(ERROR, "keyed lookup source returned %d columns instead of %d",
 				 slot->tts_tupleDescriptor->natts, natts);
@@ -1488,6 +1514,7 @@ kl_build(KeyedLookupState *kls)
 																 kls->collations[i],
 																 slot->tts_values[col])));
 		}
+		MemoryContextSwitchTo(oldcxt);
 		if (has_null)
 			continue;
 
@@ -1518,6 +1545,7 @@ kl_start_lookup(KeyedLookupState *kls)
 	ExprContext *econtext = kls->css.ss.ps.ps_ExprContext;
 	uint32		hash = 0;
 	KLBucket   *bucket;
+	MemoryContext oldcxt;
 	ListCell   *lc;
 	int			i = 0;
 
@@ -1525,6 +1553,10 @@ kl_start_lookup(KeyedLookupState *kls)
 	kls->cur_idx = 0;
 	kls->matched = false;
 	kls->looked_up = true;
+
+	/* The previous lookup is over; its key values can go */
+	MemoryContextReset(kls->lookupcxt);
+	oldcxt = MemoryContextSwitchTo(kls->lookupcxt);
 
 	foreach(lc, kls->param_exprs)
 	{
@@ -1535,6 +1567,7 @@ kl_start_lookup(KeyedLookupState *kls)
 		if (isnull)
 		{
 			kls->misses++;
+			MemoryContextSwitchTo(oldcxt);
 			return;
 		}
 		hash = hash_combine(hash,
@@ -1543,6 +1576,8 @@ kl_start_lookup(KeyedLookupState *kls)
 															 kls->outer_values[i])));
 		i++;
 	}
+
+	MemoryContextSwitchTo(oldcxt);
 
 	bucket = (KLBucket *) hash_search(kls->table, &hash, HASH_FIND, NULL);
 	if (bucket != NULL)
@@ -1582,8 +1617,11 @@ kl_access(ScanState *ss)
 	while (kls->cur_idx < list_length(kls->cur_rows))
 	{
 		KLRow	   *row = (KLRow *) list_nth(kls->cur_rows, kls->cur_idx++);
+		MemoryContext oldcxt = MemoryContextSwitchTo(kls->lookupcxt);
+		bool		matches = kl_row_matches(kls, row);
 
-		if (kl_row_matches(kls, row))
+		MemoryContextSwitchTo(oldcxt);
+		if (matches)
 		{
 			if (!kls->matched)
 				kls->hits++;
@@ -1636,6 +1674,8 @@ kl_end(CustomScanState *node)
 
 	ExecEndNode(kls->source);
 	MemoryContextDelete(kls->tablecxt);
+	MemoryContextDelete(kls->buildcxt);
+	MemoryContextDelete(kls->lookupcxt);
 }
 
 static void
