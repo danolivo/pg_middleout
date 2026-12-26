@@ -1297,8 +1297,54 @@ kl_plan_fallback(PlannerInfo *root, Query *query, Bitmapset *params,
 	return scan;
 }
 
+/*
+ * Undo what a refused attempt left in the planner's global state.
+ *
+ * Planning the rewritten query or the fallback may have made subplans of its
+ * own - the InitPlans of a min/max aggregate that create_plan() adds, for
+ * one. Nothing references them, but SS_finalize_plan(), setrefs and the
+ * executor would still process them as members of the statement. Set them
+ * to NULL, as setrefs.c does with the members of an AlternativeSubPlan it
+ * didn't choose; the plan_ids stay taken. The Params a refused plan asked the
+ * parent for are dropped too: the next SubPlan of the same level is checked
+ * against the parent's plan_params.
+ */
+static void
+kl_forget_attempt(PlannerGlobal *glob, int nsubplans, PlannerInfo *parent_root,
+				  List *saved_plan_params)
+{
+	ListCell   *lc;
+
+	for_each_from(lc, glob->subplans, nsubplans)
+		lfirst(lc) = NULL;
+
+	if (parent_root != NULL)
+		parent_root->plan_params = saved_plan_params;
+}
+
+static bool kl_try_subplan(PlannerInfo *root, SubPlan *splan);
+
 bool
 keyed_lookup_subplan(PlannerInfo *root, SubPlan *splan)
+{
+	PlannerGlobal *glob = root->glob;
+	int			nsubplans = list_length(glob->subplans);
+	PlannerInfo *parent_root;
+	List	   *saved_plan_params;
+
+	parent_root = ((PlannerInfo *) list_nth(glob->subroots,
+											splan->plan_id - 1))->parent_root;
+	saved_plan_params = parent_root != NULL ? parent_root->plan_params : NIL;
+
+	if (kl_try_subplan(root, splan))
+		return true;
+
+	kl_forget_attempt(glob, nsubplans, parent_root, saved_plan_params);
+	return false;
+}
+
+static bool
+kl_try_subplan(PlannerInfo *root, SubPlan *splan)
 {
 	PlannerGlobal *glob = root->glob;
 	PlannerInfo *subroot;
