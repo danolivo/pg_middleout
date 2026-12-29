@@ -528,6 +528,40 @@ WHERE u.y < (SELECT avg(s.x) FROM sub_tbl s WHERE s.x = u.x AND random() < 1.0);
 SELECT count(*) FROM upper_tbl u
 WHERE u.y < (SELECT avg(s.x) FROM sub_tbl s WHERE s.x = u.x AND random() < 1.0);
 
+-- EXISTS reads one row of the subplan, so the Memoize over it must be in
+-- single-row mode: otherwise the entry of a key that has rows never completes
+-- and every call with that key misses. Keys 0 and 1 have rows, 2 and 3 don't;
+-- each key must miss once. OR keeps the sublink from being pulled up, and the
+-- inequality keeps it from being hashed.
+CREATE TABLE exists_outer (x int);
+INSERT INTO exists_outer SELECT g % 4 FROM generate_series(1, 20) g;
+CREATE TABLE exists_inner (x int);
+INSERT INTO exists_inner SELECT g FROM generate_series(1, 100) g;
+ANALYZE exists_outer, exists_inner;
+
+CREATE FUNCTION explain_exists_memoize(query text) RETURNS SETOF text
+LANGUAGE plpgsql AS
+$$
+DECLARE
+  ln text;
+BEGIN
+  FOR ln IN EXECUTE format('EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) %s', query)
+  LOOP
+    RETURN NEXT regexp_replace(ln, 'Memory Usage: \d+', 'Memory Usage: N');
+  END LOOP;
+END;
+$$;
+
+SELECT explain_exists_memoize($$
+SELECT count(*) FROM exists_outer o
+WHERE o.x < 0 OR EXISTS (SELECT 1 FROM exists_inner i WHERE i.x > o.x + 98)
+$$);
+SELECT count(*) FROM exists_outer o
+WHERE o.x < 0 OR EXISTS (SELECT 1 FROM exists_inner i WHERE i.x > o.x + 98);
+
+DROP FUNCTION explain_exists_memoize(text);
+DROP TABLE exists_outer, exists_inner;
+
 RESET enable_material;
 RESET enable_nestloop;
 RESET enable_hashjoin;
