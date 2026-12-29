@@ -49,7 +49,9 @@ relation has been planned (`UPPERREL_FINAL`):
    columns, which PostgreSQL 18 and older do not look through — the extension
    traces the key to the column it is taken from and uses that column's number
    of distinct values as an upper bound, instead of assuming that every call
-   brings a new key.
+   brings a new key. An `EXISTS` subplan stops at its first row, so its
+   `Memoize` is single-row: a cache entry is complete after that row, and a
+   key that has rows is cached like one that has none.
 3. If memoization is predicted to win (or `force_memoize_subplan` is on), it
    swaps the plan the `SubPlan` points to — addressed by `plan_id` in the global
    subplans list — for the `Memoize`-capped plan. The `SubPlan` node itself is

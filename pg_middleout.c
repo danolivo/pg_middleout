@@ -1019,10 +1019,19 @@ memoize_subplan_prepare(PathWalkerCtx *ctx, SubPlan *splan,
 									 &hash_operators, &binary_mode))
 		return false;
 
-	/* Build a memoized path and cost it */
-
+	/*
+	 * Build a memoized path and cost it.
+	 *
+	 * An EXISTS subplan is executed only until its first row. Memoize marks
+	 * a cache entry complete when the subplan runs to the end, so a key that
+	 * has rows would never get a complete entry and every call with it would
+	 * be a miss: only the keys with no rows would be cached. In single-row
+	 * mode the entry is complete after its first row, which is all that
+	 * EXISTS reads.
+	 */
 	mpath = create_memoize_path(subroot, subpath->parent, subpath,
-								param_exprs, hash_operators, false,
+								param_exprs, hash_operators,
+								splan->subLinkType == EXISTS_SUBLINK,
 								binary_mode, ctx->calls);
 
 	cost_memoize_rescan(subroot->parent_root, mpath, splan->args,
